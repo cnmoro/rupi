@@ -1,0 +1,24 @@
+# Judged queries for the code search ranking measurement, one per line:
+# the file that answers it, a tab, then the query.
+#
+# They live outside src/ on purpose. Every file with a code extension under src/
+# is indexed, so a query kept there is findable BY ITSELF: the table used to be a
+# Rust array in code_search.rs, and searching for the first query below returned
+# that array as the top hit instead of the code it asks about. A .txt file is not
+# indexed, so the fixture stays out of the corpus it measures.
+#
+# They describe what the code does rather than quoting it. That is the point: the
+# doc-comment queries the test generates are the words of the chunk they ask for,
+# which flatters keyword matching, and these are the counterweight.
+provider/openai.rs	where is the KV cache breakpoint set
+compaction.rs	how does compaction choose where to cut the conversation
+tool_host.rs	kill the tool host process group
+error.rs	detect a context overflow error from the provider
+tool_host.rs	forward a tool call to another machine
+redact.rs	redact secrets from text
+output_parser.rs	parse tool calls embedded in plain text
+tools.rs	limit how many agents can run at once
+sessions.rs	append a compaction boundary to the session file
+modes/tool_daemon.rs	serve tools over stdin and stdout as a daemon
+compaction.rs	estimate the number of tokens in a message
+tools.rs	walk /proc to find orphaned children

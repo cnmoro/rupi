@@ -22,7 +22,20 @@ pub struct CodeChunk {
 #[derive(Debug, Clone)]
 pub struct CodeSearchResult {
     pub chunk: CodeChunk,
+    /// How the two rankings agreed: 1.0 led both, 0.5 or less led only one.
+    ///
+    /// This orders the results and says nothing about how good the match is.
+    /// Rank fusion throws the magnitudes away, which is what lets it combine a
+    /// cosine with a BM25 weight at all.
     pub score: f32,
+    /// How close the chunk is to the query, as the embedding model measures it.
+    ///
+    /// The calibrated half of the answer, and the number the ranking used to
+    /// report. It is what tells a caller that a repository holds nothing about
+    /// the question: every result in it scores low, where a fused score reads
+    /// near 1.0 as soon as both rankings happen to agree on which chunk is least
+    /// irrelevant. `None` when the model was unavailable and only keywords ran.
+    pub similarity: Option<f32>,
 }
 
 /// Code search index built from a directory.
@@ -30,6 +43,7 @@ pub struct CodeSearchIndex {
     chunks: Vec<CodeChunk>,
     embeddings: Array2<f32>,
     boosts: Vec<f32>,
+    lexical: Lexical,
 }
 
 static MODEL: Mutex<Option<StaticModel>> = Mutex::new(None);
@@ -153,6 +167,13 @@ const DESIRED_CHUNK_LENGTH: usize = 1500;
 pub fn walk_code_files(path: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     walk_dir(path, &mut files);
+    // Sorted, because the chunk order decides every tie in the ranking and
+    // `read_dir` hands files back in whatever order the directory was written
+    // in. Unsorted, the same tree ranked differently on two machines, and
+    // differently again after a file was rewritten. `CachedRepository::refresh`
+    // already sorted its own copy; this is the path `CodeSearchIndex::build`
+    // and `index_path` take.
+    files.sort();
     files
 }
 
@@ -499,6 +520,8 @@ struct CachedFile {
     content_hash: String,
     chunks: Vec<CodeChunk>,
     embeddings: Vec<Vec<f32>>,
+    /// One entry per chunk, in the same order.
+    terms: Vec<ChunkTerms>,
 }
 
 /// Digest of a file's content, used to decide whether embeddings can be kept.
@@ -513,6 +536,10 @@ fn content_digest(content: &str) -> String {
 struct CachedRepository {
     files: BTreeMap<PathBuf, CachedFile>,
     index: Option<Arc<CodeSearchIndex>>,
+    /// Whether the term counts were dropped because the corpus passed
+    /// [`MAX_LEXICAL_BYTES`]. They have to be rebuilt before the lexical half
+    /// can be used again, and the stamp check will not do it.
+    terms_dropped: bool,
 }
 
 /// One repository's cache, with its own lock.
@@ -549,6 +576,37 @@ impl CachedRepository {
     ) -> Result<Arc<CodeSearchIndex>, AgentError> {
         let mut paths = walk_code_files(root);
         paths.sort();
+        // Decided before anything is counted, because the decision is whether to
+        // count at all. One extra `metadata` call per file, against a rebuild
+        // this bounds to about 50 ms: see `MAX_LEXICAL_BYTES`.
+        let source_bytes: u64 = paths
+            .iter()
+            .filter_map(|path| std::fs::metadata(path).ok())
+            .map(|data| data.len())
+            // Only the files that will actually be read. One generated 9 MiB
+            // file in a code extension is skipped by the size limit below and
+            // indexed as nothing, and counting it switched the keyword half off
+            // for a repository of thirty-eight bytes.
+            .filter(|bytes| *bytes <= MAX_INDEXED_FILE_BYTES)
+            .sum();
+        let lexical_wanted = source_bytes <= MAX_LEXICAL_BYTES;
+        // A corpus that passed the cap and came back under it. Every file whose
+        // stamp still matches is skipped below without being looked at, so the
+        // counts dropped back then would never be rebuilt: the merge would see
+        // terms for the one file that happened to change and nothing for the
+        // rest, and its postings would number chunks that belong to other files.
+        // The chunks are still cached, so this needs no file read.
+        if lexical_wanted && self.terms_dropped {
+            for file in self.files.values_mut() {
+                file.terms = file
+                    .chunks
+                    .iter()
+                    .map(|chunk| chunk_terms(&chunk.content))
+                    .collect();
+            }
+            self.terms_dropped = false;
+            self.index = None;
+        }
         let mut changed = false;
         let old_len = self.files.len();
         self.files
@@ -582,7 +640,7 @@ impl CachedRepository {
             if stamp_matches && cfg!(unix) {
                 continue;
             }
-            let content = if stamp.len > 1_000_000 {
+            let content = if stamp.len > MAX_INDEXED_FILE_BYTES {
                 String::new()
             } else {
                 std::fs::read_to_string(&path).unwrap_or_default()
@@ -621,6 +679,21 @@ impl CachedRepository {
                     "Embedding count does not match chunks".into(),
                 ));
             }
+            let terms: Vec<ChunkTerms> = if lexical_wanted {
+                chunks
+                    .iter()
+                    .map(|chunk| chunk_terms(&chunk.content))
+                    .collect()
+            } else {
+                // Recorded here rather than where the rest are dropped, because
+                // this function can return early — a file deleted between the
+                // walk and the stat, or an embedding call that fails — and then
+                // the drop below never runs. A cache left holding counts for
+                // some files and not others is the one state that makes a
+                // posting point at another file's chunk.
+                self.terms_dropped = true;
+                Vec::new()
+            };
             self.index = None;
             self.files.insert(
                 path,
@@ -629,6 +702,7 @@ impl CachedRepository {
                     content_hash,
                     chunks,
                     embeddings,
+                    terms,
                 },
             );
             changed = true;
@@ -651,10 +725,56 @@ impl CachedRepository {
             )
             .map_err(|e| AgentError::Config(format!("Invalid embedding matrix: {e}")))?;
             let boosts = chunks.iter().map(ranking_boost).collect();
+            // Merged from the cache in the same file order the chunks came from,
+            // which is what `Lexical::merge` requires.
+            let lexical = if lexical_wanted {
+                Lexical::merge(self.files.values().flat_map(|file| file.terms.iter()))
+            } else {
+                // A repository that grew past the cap still holds the counts of
+                // every file cached while it was under it. Dropped here, both to
+                // free them and so the merge above can never be fed a partial
+                // corpus, which would point its postings at the wrong chunks.
+                for file in self.files.values_mut() {
+                    file.terms = Vec::new();
+                    file.terms.shrink_to_fit();
+                }
+                self.terms_dropped = true;
+                Lexical::none()
+            };
+            // The posting lists hold indices into `chunks`, and a result built
+            // from a wrong index names the wrong file with nothing in the score
+            // to show it. What makes that impossible is structural, not checked:
+            // `terms` is only ever built beside the chunks it counts, in the one
+            // place that constructs a `CachedFile`, and this line and the line
+            // above walk the same map in the same order. A tripwire on the count
+            // is all that is left to check, and it is O(1).
+            //
+            // Comparing the posting lists themselves would catch a reordering
+            // too, but it has to rebuild them from the chunk text to do it —
+            // exactly the work the per-file cache exists to avoid — and that made
+            // every refresh in a debug build four to six times slower, which is
+            // the build `cargo test` and `cargo run` use.
+            // Checked, not asserted. A debug assertion here only turns a wrong
+            // answer into a panic for developers and leaves it wrong for
+            // everyone else, and the failure is silent by nature: the postings
+            // would number chunks that belong to other files, and name them in
+            // results with nothing in the score to show it. Half a ranking is an
+            // acceptable degradation; a confident wrong file is not.
+            let lexical = if lexical.lengths.is_empty() || lexical.lengths.len() == chunks.len() {
+                lexical
+            } else {
+                self.terms_dropped = true;
+                eprintln!(
+                    "rupi: the code search keyword index did not line up with the chunks \
+                     — ranking on embeddings alone until the next change"
+                );
+                Lexical::none()
+            };
             self.index = Some(Arc::new(CodeSearchIndex {
                 chunks,
                 embeddings,
                 boosts,
+                lexical,
             }));
         }
         Ok(self.index.as_ref().expect("index initialized").clone())
@@ -747,6 +867,320 @@ fn select_top_k(scored: &mut Vec<(usize, f32)>, k: usize) {
     scored.sort_by(compare);
 }
 
+/// The lexical half of the index: BM25 posting lists over the same chunks.
+///
+/// A static embedding has no interaction between the query and the document.
+/// `potion-code-16M` averages token vectors, so a query's rare decisive word
+/// carries no more weight than its common ones, and the chunk that holds only
+/// that word loses to a chunk that reads like the query in general. BM25 weights
+/// a term by how rare it is and by how often the chunk repeats it. The two
+/// rankings fail on different queries, which is the whole reason to fuse them.
+struct Lexical {
+    /// Each term, and every chunk that holds it with the count in that chunk.
+    postings: HashMap<String, Vec<(u32, u32)>>,
+    /// Term count of every chunk, indexed as `chunks` is.
+    lengths: Vec<u32>,
+    /// Mean of `lengths`, never zero, so length normalization stays defined.
+    average_length: f32,
+}
+
+/// The largest file the indexer reads. Anything bigger is indexed as nothing.
+const MAX_INDEXED_FILE_BYTES: u64 = 1_000_000;
+
+/// How strong the best keyword match must be for the lexical half to vote.
+///
+/// Inverse document frequency already weights a common term down, but the
+/// fusion never sees a weight: it sees a rank, and a term in nine chunks out of
+/// ten still ranks some chunk first. A question about graphics code, asked of a
+/// repository that has none, ranked first on the strength of the word "with".
+///
+/// One matching term of average length scores about its own weight, so this is
+/// a floor on that weight: 1.0 is a term in about a third of the chunks or
+/// fewer. Below it the lexical ranking is not evidence of anything and the dense
+/// ranking stands alone. The floor is absolute rather than a share of the
+/// corpus, which is what keeps it meaningful in a repository of ten chunks,
+/// where every term is in most of them and no share can tell them apart.
+///
+/// It gates the fusion only. [`search_keyword`] ranks whatever it has, because
+/// when the model is missing there is no other half to fall back to.
+const MIN_LEXICAL_EVIDENCE: f32 = 1.0;
+
+/// Where BM25 stops rewarding one more occurrence of a term.
+const BM25_K1: f32 = 1.2;
+/// How much BM25 discounts a long chunk.
+const BM25_B: f32 = 0.75;
+
+/// The most indexable source the lexical half is built for, in bytes.
+///
+/// Above this the index keeps the dense ranking alone, which is what rupi did
+/// before the lexical half existed. The point is a bound, not a guess: measured
+/// over subtrees of a kernel checkout, the lexical half costs about 6 MB of
+/// resident memory and about 6 ms of post-edit rebuild per MB of source, so at
+/// this cap it can never cost more than roughly 50 MB and 50 ms, whatever the
+/// repository. Without a cap, 145 MB of source cost 811 MB and 1.6 s, and the
+/// cache holds four repositories at once.
+///
+/// A cold index of that much source already takes a minute, so the size where
+/// the fusion is switched off is a size where this tool was the wrong one
+/// anyway. 8 MiB covers rupi itself about ten times over.
+const MAX_LEXICAL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The weight of a term `holders` of `documents` chunks hold.
+///
+/// The `+ 1.0` inside the logarithm is what keeps the weight positive for a term
+/// most chunks hold. Without it a term in over half the corpus scores negative
+/// and pushes its own matches down the ranking.
+fn term_weight(documents: usize, holders: usize) -> f32 {
+    let holders = holders as f32;
+    ((documents as f32 - holders + 0.5) / (holders + 0.5) + 1.0).ln()
+}
+
+/// What one term adds to one chunk's BM25 score.
+fn bm25(weight: f32, count: u32, length: u32, average_length: f32) -> f32 {
+    let count = count as f32;
+    weight * (count * (BM25_K1 + 1.0))
+        / (count + BM25_K1 * (1.0 - BM25_B + BM25_B * length as f32 / average_length))
+}
+/// The constant of reciprocal rank fusion, at its usual value.
+///
+/// It sets how fast the reward falls with rank. At 60 the first result is worth
+/// 1/61 and the tenth 1/70, so a chunk both rankings like beats one that leads a
+/// single ranking, which is exactly the judgement being asked for.
+const RRF_K: f32 = 60.0;
+
+/// How much the lexical ranking counts against the dense one.
+///
+/// One each, and deliberately not tuned finer: the two query families in the
+/// tests do not agree about which way to lean, and neither is good enough
+/// evidence to overrule the other. See `fusing_beats_the_embedding_ranking`,
+/// which prints the whole sweep.
+const LEXICAL_WEIGHT: f32 = 1.0;
+
+/// Reciprocal rank fusion of two rankings, each ordered best first.
+///
+/// Scaled by the best score possible, so 1.0 led both rankings and a lone first
+/// place is its own weight's share of that.
+///
+/// Equal weights make exact ties ordinary rather than rare: rank 1 in one
+/// ranking and rank 2 in the other scores bit-identically either way round, and
+/// over this crate's own doc-comment queries about one query in twenty has its
+/// first result settled that way. `select_top_k` then decides by chunk index,
+/// which is the sorted path order, so the tie goes to the file that sorts first.
+/// That is arbitrary with respect to relevance, and it is the reason
+/// `walk_code_files` sorts: arbitrary and reproducible beats arbitrary and not.
+/// Breaking those ties by the dense score instead was measured, and ranked no
+/// better, so the simpler rule stays.
+fn fuse(
+    dense: &[(usize, f32)],
+    lexical: &[(usize, f32)],
+    lexical_weight: f32,
+) -> Vec<(usize, f32)> {
+    let best = (1.0 + lexical_weight) / (RRF_K + 1.0);
+    let mut fused: HashMap<usize, f32> = HashMap::new();
+    for (ranking, weight) in [(dense, 1.0), (lexical, lexical_weight)] {
+        for (rank, (index, _)) in ranking.iter().enumerate() {
+            *fused.entry(*index).or_default() += weight / (RRF_K + rank as f32 + 1.0);
+        }
+    }
+    fused
+        .into_iter()
+        .map(|(index, score)| (index, score / best))
+        .collect()
+}
+
+/// Say once that search is running on keywords alone.
+///
+/// The index already exists by then, so results keep arriving and the output
+/// looks ordinary. Half the ranking is missing and nothing else would say so.
+fn warn_once_that_the_model_is_missing() {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("rupi: the code search model is unavailable — ranking on keywords alone");
+    }
+}
+
+/// How many candidates each ranking offers the fusion.
+///
+/// Wide enough that a chunk one ranking buried is still there for the other to
+/// rescue; narrow enough that rank 300 cannot outweigh rank 2.
+fn fusion_pool(top_k: usize, chunks: usize) -> usize {
+    // Saturating, because `search` is public and `top_k` is the caller's. The
+    // tool clamps it to 50, but a plain multiplication here would panic on a
+    // debug build for any caller that did not.
+    top_k.saturating_mul(10).max(50).min(chunks)
+}
+
+/// The terms of one text, as BM25 counts them.
+///
+/// Identifiers are indexed whole AND in parts. `tokenize` keeps `_`, so
+/// `locate_boundary` is a single token and the query "locate boundary" matched
+/// none of it. The whole token stays because an exact identifier must still
+/// outrank a chunk that merely mentions both words apart.
+fn lexical_terms(text: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if raw.len() < 2 {
+            continue;
+        }
+        let whole = raw.to_lowercase();
+        let parts = split_identifier(raw);
+        // Added when they say something the whole token does not. Asking only
+        // whether there is more than one part threw away the single surviving
+        // word of `x_coordinate`, `BM25_B`, `O_NOFOLLOW` and every `_name`-style
+        // binding, because the single-letter pieces had already been dropped. The
+        // identifier was then indexed whole and nothing else, which is the case
+        // the splitting exists for.
+        let says_more = match parts.as_slice() {
+            [] => false,
+            [only] => *only != whole,
+            _ => true,
+        };
+        terms.push(whole);
+        if says_more {
+            terms.extend(parts);
+        }
+    }
+    terms
+}
+
+/// The words inside an identifier, from `snake_case` and `camelCase` alike.
+fn split_identifier(identifier: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for piece in identifier.split('_') {
+        let mut start = 0usize;
+        let mut previous_lower = false;
+        for (at, character) in piece.char_indices() {
+            if character.is_uppercase() && previous_lower && at > start {
+                parts.push(piece[start..at].to_lowercase());
+                start = at;
+            }
+            previous_lower = character.is_lowercase() || character.is_numeric();
+        }
+        if start < piece.len() {
+            parts.push(piece[start..].to_lowercase());
+        }
+    }
+    parts.retain(|part| part.len() >= 2);
+    parts
+}
+
+/// How often each term occurs in one chunk, sorted by term.
+///
+/// Kept per file in the index cache, beside that file's embeddings and for the
+/// same reason: a changed file rebuilds the whole index, and re-tokenizing every
+/// other file for that was three quarters of the rebuild.
+///
+/// It costs about two and a half times the chunk text it indexes, measured over
+/// this crate's own `src`, and the posting lists add about as much again. That is
+/// per repository, and the cache holds four. A term is stored once per chunk that
+/// holds it; interning them against one table per repository would recover most
+/// of it, at the price of a vocabulary that has to survive every refresh, and
+/// [`MAX_LEXICAL_BYTES`] bounds the whole thing instead.
+type ChunkTerms = Vec<(String, u32)>;
+
+/// Count the terms of one chunk.
+fn chunk_terms(content: &str) -> ChunkTerms {
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    for term in lexical_terms(content) {
+        *counts.entry(term).or_default() += 1;
+    }
+    let mut terms: ChunkTerms = counts.into_iter().collect();
+    // Sorted so the posting lists come out the same whatever the hasher did.
+    terms.sort();
+    terms
+}
+
+impl Lexical {
+    /// No lexical half at all: every query abstains and the dense ranking stands.
+    fn none() -> Self {
+        Lexical {
+            postings: HashMap::new(),
+            lengths: Vec::new(),
+            average_length: 1.0,
+        }
+    }
+
+    fn build(chunks: &[CodeChunk]) -> Self {
+        let counted: Vec<ChunkTerms> = chunks
+            .iter()
+            .map(|chunk| chunk_terms(&chunk.content))
+            .collect();
+        Lexical::merge(counted.iter())
+    }
+
+    /// Posting lists over chunks already counted, in the order given.
+    ///
+    /// The order is the caller's invariant: it must match the order of the
+    /// `chunks` the same index holds, or a result points at another chunk.
+    fn merge<'a>(counted: impl Iterator<Item = &'a ChunkTerms>) -> Self {
+        let mut postings: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+        let mut lengths: Vec<u32> = Vec::new();
+        let mut total = 0u64;
+        for (index, terms) in counted.enumerate() {
+            let length: u64 = terms.iter().map(|(_, count)| u64::from(*count)).sum();
+            lengths.push(length.min(u64::from(u32::MAX)) as u32);
+            total += length;
+            for (term, count) in terms {
+                // Looked up before cloning: the term is already in the map for
+                // every chunk after the first that holds it, and cloning the key
+                // on each of those was most of the merge.
+                match postings.get_mut(term.as_str()) {
+                    Some(list) => list.push((index as u32, *count)),
+                    None => {
+                        postings.insert(term.clone(), vec![(index as u32, *count)]);
+                    }
+                }
+            }
+        }
+        let average_length = if total == 0 || lengths.is_empty() {
+            1.0
+        } else {
+            total as f32 / lengths.len() as f32
+        };
+        Lexical {
+            postings,
+            lengths,
+            average_length,
+        }
+    }
+
+    /// BM25 for every chunk a query term reaches, boosted as the dense half is.
+    ///
+    /// Empty when no term is in the index: a query of stop words scores nothing,
+    /// and scoring nothing must not be mistaken for scoring every chunk zero.
+    fn score(&self, query: &str, boosts: &[f32]) -> Vec<(usize, f32)> {
+        let documents = self.lengths.len();
+        if documents == 0 {
+            return Vec::new();
+        }
+        let mut terms = lexical_terms(query);
+        terms.sort();
+        terms.dedup();
+        let mut accumulated = vec![0f32; documents];
+        let mut reached = false;
+        for term in terms {
+            let Some(postings) = self.postings.get(&term) else {
+                continue;
+            };
+            let weight = term_weight(documents, postings.len());
+            reached = true;
+            for &(document, count) in postings {
+                let index = document as usize;
+                accumulated[index] += bm25(weight, count, self.lengths[index], self.average_length);
+            }
+        }
+        if !reached {
+            return Vec::new();
+        }
+        accumulated
+            .into_iter()
+            .enumerate()
+            .filter(|(_, score)| *score > 0.0)
+            .map(|(index, score)| (index, score * boosts.get(index).copied().unwrap_or(1.0)))
+            .collect()
+    }
+}
+
 impl CodeSearchIndex {
     /// Build an index from a directory.
     pub fn build(path: &Path) -> Result<Self, AgentError> {
@@ -775,42 +1209,91 @@ impl CodeSearchIndex {
         };
 
         let boosts = chunks.iter().map(ranking_boost).collect();
+        // The same cap as `CachedRepository::refresh`, measured on the chunk text
+        // rather than on the files, because by here the files are already read.
+        let indexed_bytes: u64 = chunks.iter().map(|chunk| chunk.content.len() as u64).sum();
+        let lexical = if indexed_bytes <= MAX_LEXICAL_BYTES {
+            Lexical::build(&chunks)
+        } else {
+            Lexical::none()
+        };
         Ok(CodeSearchIndex {
             chunks,
             embeddings,
             boosts,
+            lexical,
         })
     }
 
     /// Search with a natural language query.
+    ///
+    /// Two rankings are fused: the dense one over `potion-code-16M` embeddings
+    /// and the BM25 one from [`Lexical`]. Reciprocal rank fusion needs no shared
+    /// scale between them, which matters because a cosine and a BM25 weight have
+    /// none, and no scale a corpus does not set.
+    ///
+    /// Each result carries both numbers, because they answer different
+    /// questions: `score` is how the two rankings agreed and orders the list,
+    /// and `similarity` is how close the chunk is, which is the only one of the
+    /// two that can say a repository holds nothing about the query.
     pub fn search(&self, query: &str, top_k: usize) -> Vec<CodeSearchResult> {
-        if self.chunks.is_empty() || query.trim().is_empty() {
+        if self.chunks.is_empty() || query.trim().is_empty() || top_k == 0 {
             return Vec::new();
         }
+        let pool = fusion_pool(top_k, self.chunks.len());
+        // Filled by chunk index, in order, before the ranking is cut down, so a
+        // result the lexical half alone brought in still reports its own cosine.
+        let mut cosines: Vec<f32> = Vec::new();
+        let mut dense = self.dense_scores(query, &mut cosines);
+        let similarity = (!dense.is_empty()).then_some(cosines);
+        select_top_k(&mut dense, pool);
+        let mut lexical = self.lexical.score(query, &self.boosts);
+        select_top_k(&mut lexical, pool);
+        // A ranking whose best match is weak is not evidence, and rank fusion
+        // cannot express how weak it is: see `MIN_LEXICAL_EVIDENCE`.
+        if lexical
+            .first()
+            .is_none_or(|(_, best)| *best < MIN_LEXICAL_EVIDENCE)
+        {
+            lexical.clear();
+        }
 
-        let guard = match get_model() {
-            Ok(g) => g,
-            Err(_) => return Vec::new(),
-        };
-        let model = match guard.as_ref() {
-            Some(m) => m,
-            None => return Vec::new(),
-        };
+        // Fused even when one half came back empty, which is not an error: a
+        // query of stop words reaches no indexed term, and the model is loaded
+        // lazily so it can fail after the index already exists. One path keeps
+        // one meaning for the score, and the lone ranking is still an answer.
+        let mut scored = fuse(&dense, &lexical, LEXICAL_WEIGHT);
+        // The map hands them over in an arbitrary order, and `select_top_k`
+        // breaks ties by chunk index, so the result is the same every run.
+        select_top_k(&mut scored, top_k);
+        self.results(&scored, top_k, similarity.as_deref())
+    }
 
+    /// Cosine similarity against every chunk, boosted, and the plain cosines.
+    ///
+    /// Two numbers because they are for different things. The boosted score
+    /// ranks; the plain cosine is what a caller reads as "how close is this",
+    /// and reporting the boosted one put a definition in a non-test file at
+    /// 1.149 under a legend that promised zero to one.
+    fn dense_scores(&self, query: &str, cosines: &mut Vec<f32>) -> Vec<(usize, f32)> {
+        let Ok(guard) = get_model() else {
+            warn_once_that_the_model_is_missing();
+            return Vec::new();
+        };
+        let Some(model) = guard.as_ref() else {
+            warn_once_that_the_model_is_missing();
+            return Vec::new();
+        };
         let query_emb = model.encode_single(query);
-        if query_emb.is_empty() {
-            return Vec::new();
-        }
-
-        let n = self.embeddings.nrows();
         let dim = self.embeddings.ncols();
         if dim == 0 || query_emb.len() != dim {
             return Vec::new();
         }
-
-        // Compute cosine similarity scores
-        let mut scored: Vec<(usize, f32)> = (0..n)
+        cosines.clear();
+        cosines.reserve(self.embeddings.nrows());
+        (0..self.embeddings.nrows())
             .map(|i| {
+                // Embeddings and the query are already L2-normalized by model2vec.
                 let dot: f32 = self
                     .embeddings
                     .row(i)
@@ -818,22 +1301,26 @@ impl CodeSearchIndex {
                     .zip(query_emb.iter())
                     .map(|(a, b)| a * b)
                     .sum();
-                (i, dot) // embeddings and query are already L2-normalized by model2vec
+                cosines.push(dot);
+                (i, dot * self.boosts[i])
             })
-            .collect();
+            .collect()
+    }
 
-        for (i, score) in &mut scored {
-            *score *= self.boosts[*i];
-        }
-        select_top_k(&mut scored, top_k);
-
-        // Take top-k
-        let k = top_k.min(scored.len());
-        scored[..k]
+    /// The first `top_k` of an already ordered ranking, as results.
+    fn results(
+        &self,
+        scored: &[(usize, f32)],
+        top_k: usize,
+        similarity: Option<&[f32]>,
+    ) -> Vec<CodeSearchResult> {
+        scored
             .iter()
-            .map(|&(i, score)| CodeSearchResult {
-                chunk: self.chunks[i].clone(),
+            .take(top_k)
+            .map(|&(index, score)| CodeSearchResult {
+                chunk: self.chunks[index].clone(),
                 score,
+                similarity: similarity.map(|all| all[index]),
             })
             .collect()
     }
@@ -854,16 +1341,36 @@ pub fn format_results(query: &str, results: &[CodeSearchResult]) -> String {
         return format!("No results found for: {}\n", query);
     }
 
-    let mut out = format!("Search results for: {}\n\n", query);
+    let mut out = format!("Search results for: {}\n", query);
+    if results.iter().any(|r| r.similarity.is_some()) {
+        // Named, because two numbers with no legend is worse than one.
+        out.push_str(
+            "score: how the keyword and embedding rankings agreed. \
+             similarity: how close the chunk is, 0 to 1 — low for every result \
+             means the code is not here.\n",
+        );
+    }
+    out.push('\n');
     for (i, r) in results.iter().enumerate() {
-        out.push_str(&format!(
-            "{}. {}:{}-{} (score: {:.4})\n",
-            i + 1,
-            r.chunk.file_path,
-            r.chunk.start_line,
-            r.chunk.end_line,
-            r.score
-        ));
+        match r.similarity {
+            Some(similarity) => out.push_str(&format!(
+                "{}. {}:{}-{} (score: {:.4}, similarity: {:.4})\n",
+                i + 1,
+                r.chunk.file_path,
+                r.chunk.start_line,
+                r.chunk.end_line,
+                r.score,
+                similarity
+            )),
+            None => out.push_str(&format!(
+                "{}. {}:{}-{} (score: {:.4})\n",
+                i + 1,
+                r.chunk.file_path,
+                r.chunk.start_line,
+                r.chunk.end_line,
+                r.score
+            )),
+        }
         // Show first 5 lines of the chunk
         for line in r.chunk.content.lines().take(5) {
             out.push_str(&format!("  {}\n", line));
@@ -876,8 +1383,11 @@ pub fn format_results(query: &str, results: &[CodeSearchResult]) -> String {
     out
 }
 
-/// Extract keyword tokens from a string for BM25-like matching.
-/// Simple: split on non-alphanumeric (except underscore), lowercase, filter short words.
+/// Split a string into plain tokens: lowercase, at least two characters, `_` kept.
+///
+/// Public since before the lexical index, which uses `lexical_terms` instead
+/// because that also splits identifiers apart. Nothing inside the crate calls
+/// this one now.
 pub fn tokenize(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|s| s.len() >= 2)
@@ -885,57 +1395,908 @@ pub fn tokenize(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Simple BM25 scoring for keyword-based code search.
-/// Used as a fallback when the model isn't loaded yet.
+/// Keyword-only search, for when the embedding model is unavailable.
+///
+/// The same BM25 the index fuses, scored in one pass and counting only the
+/// query's own terms. Building the whole inverted index for one call instead
+/// took four times as long and held the corpus twice over — 273 MB for a 45 MB
+/// tree — and this is the path taken when the machine could not even load a
+/// 16 MB model, so it is the last place to spend memory.
+///
+/// Before that it was a second, weaker scorer with no inverse document
+/// frequency at all, which ranked a chunk repeating `the` above one holding the
+/// rare term that was asked for.
 pub fn search_keyword(chunks: &[CodeChunk], query: &str, top_k: usize) -> Vec<CodeSearchResult> {
-    if chunks.is_empty() || query.trim().is_empty() {
+    if chunks.is_empty() || query.trim().is_empty() || top_k == 0 {
+        return Vec::new();
+    }
+    let mut wanted = lexical_terms(query);
+    wanted.sort();
+    wanted.dedup();
+    if wanted.is_empty() {
         return Vec::new();
     }
 
-    let query_tokens = tokenize(query);
-    if query_tokens.is_empty() {
-        return Vec::new();
-    }
-
-    // Build per-chunk token sets
-    let n = chunks.len();
-    let mut scored: Vec<(usize, f32)> = Vec::with_capacity(n);
-
-    for (i, chunk) in chunks.iter().enumerate() {
-        let tokens = tokenize(&chunk.content);
-        let total = tokens.len() as f32;
-        if total == 0.0 {
-            continue;
-        }
-
-        // Count query token occurrences in this chunk
-        let mut score = 0.0f32;
-        for qt in &query_tokens {
-            let tf = tokens.iter().filter(|t| *t == qt).count() as f32;
-            if tf > 0.0 {
-                // TF with normalization
-                score += (1.0 + tf.log10()) / (1.0 + total.log10());
+    // One pass: the length of every chunk, and the count of every query term in
+    // the chunks that hold one. Nothing else is kept.
+    let mut lengths: Vec<u32> = Vec::with_capacity(chunks.len());
+    let mut holders = vec![0usize; wanted.len()];
+    let mut counts = vec![0u32; wanted.len()];
+    let mut hits: Vec<(usize, usize, u32)> = Vec::new();
+    let mut total = 0u64;
+    for (index, chunk) in chunks.iter().enumerate() {
+        counts.iter_mut().for_each(|count| *count = 0);
+        let mut length = 0u32;
+        for term in lexical_terms(&chunk.content) {
+            length = length.saturating_add(1);
+            if let Ok(at) = wanted.binary_search(&term) {
+                counts[at] += 1;
             }
         }
-
-        if score > 0.0 {
-            scored.push((i, score));
+        lengths.push(length);
+        total += u64::from(length);
+        for (at, count) in counts.iter().enumerate() {
+            if *count > 0 {
+                holders[at] += 1;
+                hits.push((index, at, *count));
+            }
         }
     }
+    let average_length = if total == 0 {
+        1.0
+    } else {
+        total as f32 / chunks.len() as f32
+    };
 
-    select_top_k(&mut scored, top_k);
-    let k = top_k.min(scored.len());
-    scored[..k]
+    let weights: Vec<f32> = holders
         .iter()
-        .map(|&(i, score)| CodeSearchResult {
-            chunk: chunks[i].clone(),
+        .map(|holders| term_weight(chunks.len(), *holders))
+        .collect();
+    let mut accumulated = vec![0f32; chunks.len()];
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    for (index, at, count) in hits {
+        accumulated[index] += bm25(weights[at], count, lengths[index], average_length);
+    }
+    let mut scored: Vec<(usize, f32)> = accumulated
+        .into_iter()
+        .enumerate()
+        .filter(|(_, score)| *score > 0.0)
+        .map(|(index, score)| (index, score * ranking_boost(&chunks[index])))
+        .collect();
+    select_top_k(&mut scored, top_k);
+    scored
+        .iter()
+        .take(top_k)
+        .map(|&(index, score)| CodeSearchResult {
+            chunk: chunks[index].clone(),
             score,
+            similarity: None,
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// A query, and the one place in the tree that answers it.
+    struct Judged {
+        query: String,
+        file: String,
+        /// A line the answering chunk must cover, or 0 to judge by file alone.
+        line: usize,
+    }
+
+    /// Queries that describe what the code does, read from `tests/search-queries.txt`.
+    ///
+    /// Kept out of `src/` because everything under it is indexed: as a Rust
+    /// array here, the table answered its own first query better than the code
+    /// that query was about.
+    fn intent_queries() -> Vec<Judged> {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/search-queries.txt");
+        let text = std::fs::read_to_string(&path).expect("the judged queries are readable");
+        let queries: Vec<Judged> = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#') && !line.trim().is_empty())
+            .map(|line| {
+                let (file, query) = line
+                    .split_once('\t')
+                    .unwrap_or_else(|| panic!("no tab in {:?}", line));
+                Judged {
+                    query: query.trim().to_string(),
+                    file: file.trim().to_string(),
+                    line: 0,
+                }
+            })
+            .collect();
+        assert!(queries.len() >= 8, "only {} judged queries", queries.len());
+        queries
+    }
+
+    /// Every documented item in the tree becomes a query that asks for itself.
+    ///
+    /// Written by nobody for this test, so it cannot be tuned to flatter either
+    /// ranking, and large enough that one lucky query changes nothing.
+    fn judged_queries(root: &std::path::Path) -> Vec<Judged> {
+        let declarations = [
+            "pub fn ",
+            "fn ",
+            "pub struct ",
+            "struct ",
+            "pub const ",
+            "const ",
+            "pub enum ",
+            "enum ",
+            "pub trait ",
+            "trait ",
+            "pub async fn ",
+            "async fn ",
+        ];
+        let mut out: Vec<Judged> = intent_queries();
+        for path in walk_code_files(root) {
+            let file = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
+            // This file's own doc comments are left out. They are a tenth of the
+            // tree's, most of them were written by the change the measurement is
+            // here to judge, and a benchmark must not be allowed to grade itself
+            // on text its author wrote for it.
+            if file == "code_search.rs" {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut doc: Vec<String> = Vec::new();
+            for (offset, line) in text.lines().enumerate() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("///") {
+                    doc.push(rest.trim().to_string());
+                    continue;
+                }
+                if line.starts_with("//") || line.is_empty() {
+                    continue;
+                }
+                let declares = declarations.iter().any(|keyword| line.starts_with(keyword));
+                if declares && !doc.is_empty() {
+                    let query = doc
+                        .join(" ")
+                        .replace(['`', '[', ']', '*'], "")
+                        .split_whitespace()
+                        .take(24)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if tokenize(&query).len() >= 8 {
+                        out.push(Judged {
+                            query,
+                            file: file.clone(),
+                            line: offset + 1,
+                        });
+                    }
+                }
+                doc.clear();
+            }
+        }
+        out
+    }
+
+    /// Recall at five and mean reciprocal rank of one ranking over the queries.
+    fn measure(
+        index: &CodeSearchIndex,
+        queries: &[&Judged],
+        rank: impl Fn(&CodeSearchIndex, &str, usize) -> Vec<CodeSearchResult>,
+    ) -> (usize, f64) {
+        let mut hits = 0usize;
+        let mut reciprocal = 0.0f64;
+        for judged in queries {
+            let results = rank(index, &judged.query, 5);
+            let at = results.iter().position(|result| {
+                result.chunk.file_path == judged.file
+                    && (judged.line == 0
+                        || (result.chunk.start_line <= judged.line
+                            && judged.line <= result.chunk.end_line))
+            });
+            if let Some(at) = at {
+                hits += 1;
+                reciprocal += 1.0 / (at + 1) as f64;
+            }
+        }
+        (hits, reciprocal / queries.len() as f64)
+    }
+
+    #[test]
+    fn an_identifier_is_indexed_whole_and_in_parts() {
+        let terms = lexical_terms("fn locateBoundary_at(x) { SCREAMING_CASE }");
+        for wanted in [
+            "locateboundary_at",
+            "locate",
+            "boundary",
+            "at",
+            "screaming_case",
+            "screaming",
+            "case",
+        ] {
+            assert!(terms.contains(&wanted.to_string()), "missing {}", wanted);
+        }
+    }
+
+    #[test]
+    fn one_surviving_word_of_an_identifier_is_still_indexed() {
+        // The single-letter pieces are dropped first, so these identifiers came
+        // out with exactly one part and were indexed whole and nothing else.
+        for (identifier, word) in [
+            ("x_coordinate", "coordinate"),
+            ("BM25_B", "bm25"),
+            ("O_NOFOLLOW", "nofollow"),
+            ("_config", "config"),
+        ] {
+            let terms = lexical_terms(identifier);
+            assert!(
+                terms.contains(&word.to_string()),
+                "{} did not index {}: {:?}",
+                identifier,
+                word,
+                terms
+            );
+        }
+    }
+
+    /// The same case through the ranking: the word must find the definition.
+    #[test]
+    fn a_word_inside_an_identifier_finds_its_definition() {
+        let chunks = vec![
+            CodeChunk {
+                file_path: "other.rs".into(),
+                start_line: 1,
+                end_line: 2,
+                content: "fn unrelated() { nothing_here(); }".into(),
+                language: Some("rust".into()),
+            },
+            CodeChunk {
+                file_path: "geom.rs".into(),
+                start_line: 1,
+                end_line: 2,
+                content: "pub fn x_coordinate(p: Point) -> f32 { p.x }".into(),
+                language: Some("rust".into()),
+            },
+        ];
+        let results = search_keyword(&chunks, "coordinate", 2);
+        assert_eq!(
+            results.first().map(|r| r.chunk.file_path.as_str()),
+            Some("geom.rs"),
+            "the word did not reach the identifier: {:?}",
+            results
+                .iter()
+                .map(|r| &r.chunk.file_path)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_corpus_order_does_not_come_from_the_filesystem() {
+        // Chunk order decides every tie in the ranking. `read_dir` returns files
+        // in the order the directory was written, so the same tree ranked
+        // differently on two machines until this was sorted.
+        let root = sample_tree(
+            "sorted",
+            &[
+                ("zz.rs", "fn zz() {}"),
+                ("mm.rs", "fn mm() {}"),
+                ("aa.rs", "fn aa() {}"),
+            ],
+        );
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/bb.rs"), "fn bb() {}").unwrap();
+        let found = walk_code_files(&root);
+        let mut sorted = found.clone();
+        sorted.sort();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found, sorted, "the walk is not in a reproducible order");
+    }
+
+    #[test]
+    fn a_lone_ranking_scores_at_most_a_half() {
+        // The score has to mean one thing on every path. Half of it says one
+        // ranking answered and the other did not.
+        let alone = fuse(&[(1usize, 0.9f32), (2, 0.8)], &[], LEXICAL_WEIGHT);
+        let mut alone = alone;
+        select_top_k(&mut alone, 2);
+        assert!(
+            (alone[0].1 - 0.5).abs() < 1e-6,
+            "a lone first place scored {}",
+            alone[0].1
+        );
+        let both = fuse(&[(1usize, 0.9f32)], &[(1usize, 4.0f32)], LEXICAL_WEIGHT);
+        assert!(
+            (both[0].1 - 1.0).abs() < 1e-6,
+            "leading both scored {}",
+            both[0].1
+        );
+        // And an empty query reaches neither half.
+        assert!(fuse(&[], &[], LEXICAL_WEIGHT).is_empty());
+    }
+
+    #[test]
+    fn a_single_word_token_is_counted_once() {
+        // The whole token and its only part are the same string, so adding both
+        // would double every ordinary word's term frequency.
+        let terms = lexical_terms("budget");
+        assert_eq!(terms, vec!["budget".to_string()]);
+    }
+
+    #[test]
+    fn splitting_an_identifier_keeps_digits_and_drops_single_letters() {
+        assert_eq!(split_identifier("sha256Digest"), vec!["sha256", "digest"]);
+        assert_eq!(split_identifier("a_window"), vec!["window"]);
+        assert_eq!(split_identifier("HTTPServer"), vec!["httpserver"]);
+    }
+
+    #[test]
+    fn a_multibyte_identifier_splits_on_character_boundaries() {
+        // `piece[start..at]` is a byte slice, so a non-ascii character before an
+        // uppercase one would panic if the offsets were counted in characters.
+        let terms = lexical_terms("fn médiaValor() {}");
+        assert!(terms.contains(&"média".to_string()), "{:?}", terms);
+        assert!(terms.contains(&"valor".to_string()), "{:?}", terms);
+    }
+
+    /// Two chunks, each holding one query word. The rare word must win.
+    #[test]
+    fn a_rare_term_outweighs_a_common_one() {
+        let mut chunks = Vec::new();
+        // "window" is everywhere; "orphaned" is in one chunk only.
+        for index in 0..20 {
+            chunks.push(CodeChunk {
+                file_path: format!("common{}.rs", index),
+                start_line: 1,
+                end_line: 2,
+                content: "fn resize_window() { window(); window(); }".into(),
+                language: Some("rust".into()),
+            });
+        }
+        chunks.push(CodeChunk {
+            file_path: "rare.rs".into(),
+            start_line: 1,
+            end_line: 2,
+            content: "fn reap() { orphaned(); }".into(),
+            language: Some("rust".into()),
+        });
+        let results = search_keyword(&chunks, "window orphaned", 3);
+        assert_eq!(
+            results[0].chunk.file_path,
+            "rare.rs",
+            "the common term outranked the rare one: {:?}",
+            results
+                .iter()
+                .map(|r| (&r.chunk.file_path, r.score))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The case the dense half cannot see: an identifier spelled as two words.
+    #[test]
+    fn an_identifier_beats_prose_that_only_mentions_the_words() {
+        let chunks = vec![
+            CodeChunk {
+                file_path: "prose.rs".into(),
+                start_line: 1,
+                end_line: 3,
+                content: "// We locate the window and then find the boundary of it,
+                          // because the boundary has to be somewhere we can locate.
+"
+                .into(),
+                language: Some("rust".into()),
+            },
+            CodeChunk {
+                file_path: "def.rs".into(),
+                start_line: 1,
+                end_line: 2,
+                content: "pub fn locate_boundary(hint: usize) -> usize { hint }".into(),
+                language: Some("rust".into()),
+            },
+        ];
+        let results = search_keyword(&chunks, "locate boundary", 2);
+        assert_eq!(
+            results[0].chunk.file_path,
+            "def.rs",
+            "the definition lost to prose: {:?}",
+            results
+                .iter()
+                .map(|r| (&r.chunk.file_path, r.score))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A directory of small files, for the tests that need a real index.
+    fn sample_tree(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("rupi-{}-{}", name, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        for (file, body) in files {
+            std::fs::write(root.join(file), body).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn an_absurd_result_count_is_not_an_overflow() {
+        // `search` is public, and the pool is ten times what the caller asked
+        // for. A plain multiplication panicked here on a debug build.
+        assert_eq!(fusion_pool(usize::MAX, 7), 7);
+        assert_eq!(fusion_pool(0, 7), 7);
+        assert_eq!(fusion_pool(5, 3), 3);
+    }
+
+    /// The fused order must not depend on how a hash map felt like iterating.
+    ///
+    /// Every `HashMap` in a process gets its own hasher seed, so repeating the
+    /// fusion inside one test really does vary the order it comes out in. Only
+    /// the comparator's tiebreak on the chunk index makes the result stable, and
+    /// without it a search would return the same chunks in a different order
+    /// every call.
+    #[test]
+    fn the_fusion_does_not_depend_on_hash_order() {
+        let dense = [(5usize, 0.9f32), (3, 0.8), (1, 0.7), (9, 0.6)];
+        let lexical = [(1usize, 4.0f32), (3, 3.0), (5, 2.0), (7, 1.0)];
+        let order = |weight: f32| {
+            let mut scored = fuse(&dense, &lexical, weight);
+            select_top_k(&mut scored, 4);
+            scored
+        };
+        let first = order(LEXICAL_WEIGHT);
+        assert_eq!(first.len(), 4);
+        for _ in 0..50 {
+            assert_eq!(first, order(LEXICAL_WEIGHT), "the fused order changed");
+        }
+        // A chunk both rankings put first must beat one that leads only a single
+        // ranking, which is the whole claim reciprocal rank fusion makes.
+        let both = fuse(&[(2usize, 1.0f32)], &[(2usize, 1.0f32)], LEXICAL_WEIGHT);
+        let one = fuse(&[(2usize, 1.0f32)], &[(4usize, 1.0f32)], LEXICAL_WEIGHT);
+        assert!(both[0].1 > one.iter().map(|(_, score)| *score).fold(0.0, f32::max));
+    }
+
+    #[test]
+    #[ignore = "requires live provider credentials or downloaded model; run explicitly with --ignored"]
+    fn a_query_no_term_reaches_still_returns_the_dense_ranking() {
+        let root = sample_tree(
+            "nolex",
+            &[
+                (
+                    "a.rs",
+                    "fn authenticate(user: &str) -> bool { user == \"admin\" }",
+                ),
+                (
+                    "b.rs",
+                    "fn connect(url: &str) -> Socket { Socket::open(url) }",
+                ),
+            ],
+        );
+        let index = CodeSearchIndex::build(&root).expect("index");
+        // No chunk holds either term, so BM25 reaches nothing. The dense ranking
+        // was the whole answer before the fusion, and it must still be an answer.
+        let results = index.search("zzqqxx yywwvv", 5);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            !results.is_empty(),
+            "a query with no lexical match returned nothing"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires live provider credentials or downloaded model; run explicitly with --ignored"]
+    fn the_fused_order_is_the_same_every_run() {
+        let root = sample_tree(
+            "stable",
+            &[
+                (
+                    "auth.rs",
+                    "fn authenticate(user: &str) -> bool { user == \"root\" }",
+                ),
+                (
+                    "server.rs",
+                    "fn listen(port: u16) { bind_tcp_socket(port) }",
+                ),
+                ("db.rs", "fn connect_database(url: &str) { pool_open(url) }"),
+                ("util.rs", "fn retry(times: u32) { for _ in 0..times {} }"),
+            ],
+        );
+        let index = CodeSearchIndex::build(&root).expect("index");
+        // The fused scores come out of a hash map, whose iteration order changes
+        // between runs. Only the comparator's index tiebreak makes this stable.
+        let order = |results: &[CodeSearchResult]| {
+            results
+                .iter()
+                .map(|r| (r.chunk.file_path.clone(), r.chunk.start_line))
+                .collect::<Vec<_>>()
+        };
+        let first = order(&index.search("authenticate a user", 4));
+        for _ in 0..5 {
+            assert_eq!(
+                first,
+                order(&index.search("authenticate a user", 4)),
+                "the order changed between runs"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Over the cap the lexical half is not built, and nothing of it is kept.
+    ///
+    /// The bulk of this corpus is sparse files of NUL bytes, just under the
+    /// per-file limit so they still count toward the cap. They are read, and
+    /// they chunk, but they hold no term at all, so the test stays fast instead
+    /// of tokenizing ten real megabytes on every `cargo test`.
+    ///
+    /// Shell files, because they have no tree-sitter grammar here and so take
+    /// the cheap line chunker.
+    #[test]
+    fn a_corpus_over_the_cap_keeps_the_dense_ranking_alone() {
+        let root = std::env::temp_dir().join(format!("rupi-cap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let line = "echo one two three four five six seven eight nine ten eleven twelve\n";
+        let mut cache = CachedRepository::default();
+        let mut encode = |texts: &[String]| -> Result<Vec<Vec<f32>>, AgentError> {
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        };
+
+        // Under the cap first, so the counts really are cached before the corpus
+        // grows past it. A repository that crosses the line must not keep them.
+        std::fs::write(root.join("a.sh"), line.repeat(100 * 1024 / line.len())).unwrap();
+        std::fs::write(root.join("b.sh"), line.repeat(100 * 1024 / line.len())).unwrap();
+        let small = cache.refresh(&root, &mut encode).unwrap();
+        assert_eq!(small.lexical.lengths.len(), small.chunks.len());
+        assert!(
+            small.chunks.len() > 100,
+            "only {} chunks",
+            small.chunks.len()
+        );
+        assert!(cache.files.values().all(|file| !file.terms.is_empty()));
+
+        for name in 0..10 {
+            let path = root.join(format!("big{:02}.sh", name));
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(900_000)
+                .unwrap();
+        }
+        let big = cache.refresh(&root, &mut encode).unwrap();
+        let chunks = big.chunks.len();
+        let lexical = big.lexical.lengths.len();
+        let kept: usize = cache.files.values().map(|file| file.terms.len()).sum();
+        let answered = big.search("three four five", 3).len();
+
+        // And back under it. Every file's stamp still matches, so nothing is
+        // re-read: the counts have to be rebuilt from the cached chunks or the
+        // index comes out holding terms for some files and not others.
+        for name in 0..10 {
+            std::fs::remove_file(root.join(format!("big{:02}.sh", name))).unwrap();
+        }
+        // One of the two real files changes as well, which is the dangerous
+        // shape: without the rebuild, that file alone would have counts and the
+        // posting lists would number chunks belonging to the other one.
+        std::fs::write(root.join("a.sh"), line.repeat(100 * 1024 / line.len() + 7)).unwrap();
+        let back = cache.refresh(&root, &mut encode).unwrap();
+        let back_lexical = back.lexical.lengths.len();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            chunks > small.chunks.len(),
+            "the big files were not indexed"
+        );
+        assert_eq!(lexical, 0, "the lexical half was built past the cap");
+        assert_eq!(kept, 0, "the cached term counts were not dropped");
+        assert!(back.chunks.len() > 100, "the corpus did not come back");
+        assert_eq!(
+            back_lexical,
+            back.chunks.len(),
+            "coming back under the cap left the lexical index partial"
+        );
+        for (term, postings) in &back.lexical.postings {
+            for (chunk, _) in postings {
+                assert!(
+                    back.chunks[*chunk as usize]
+                        .content
+                        .to_lowercase()
+                        .contains(term.split('_').next().unwrap_or(term)),
+                    "posting for {:?} points at {:?}",
+                    term,
+                    back.chunks[*chunk as usize].file_path
+                );
+            }
+        }
+        // Search still answers; the fake two-dimensional embeddings cannot match
+        // a real query embedding, so the dense half finds nothing to return.
+        assert_eq!(answered, 0, "a fake embedding matched a real query");
+    }
+
+    /// One huge generated file must not switch the keyword half off.
+    ///
+    /// The cap is about what the index holds. A file over the per-file limit is
+    /// indexed as nothing, so counting its bytes turned the keyword ranking off
+    /// for a repository that had almost nothing in it.
+    #[test]
+    fn a_file_too_big_to_index_does_not_count_against_the_cap() {
+        let root = std::env::temp_dir().join(format!("rupi-huge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("small.sh"), "echo alpha_term\n").unwrap();
+        std::fs::File::create(root.join("generated.sh"))
+            .unwrap()
+            .set_len(9 * 1024 * 1024)
+            .unwrap();
+        let mut cache = CachedRepository::default();
+        let mut encode = |texts: &[String]| -> Result<Vec<Vec<f32>>, AgentError> {
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        };
+        let index = cache.refresh(&root, &mut encode).unwrap();
+        let lengths = index.lexical.lengths.len();
+        let chunks = index.chunks.len();
+        let found = index.lexical.postings.contains_key("alpha_term");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(lengths, chunks, "the keyword half was switched off");
+        assert!(found, "the one real file was not indexed");
+    }
+
+    /// A refresh that fails past the cap must not leave the counts half kept.
+    ///
+    /// `refresh` can return early — a file deleted between the walk and the
+    /// stat, an embedding call that fails — and `src/tools.rs` treats that as an
+    /// ordinary fall back to keyword search, leaving the cache behind. If the
+    /// run that failed had already written an empty term list for one file, the
+    /// next refresh under the cap would merge counts for some files and not
+    /// others, and number its postings from the wrong offset.
+    #[test]
+    fn a_failed_refresh_past_the_cap_leaves_nothing_crossed() {
+        let root = std::env::temp_dir().join(format!("rupi-crossed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.sh"), "echo alpha_term\n").unwrap();
+        std::fs::write(root.join("m.sh"), "echo mike_term\n").unwrap();
+        let mut cache = CachedRepository::default();
+        let mut encode = |texts: &[String]| -> Result<Vec<Vec<f32>>, AgentError> {
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        };
+        cache.refresh(&root, &mut encode).unwrap();
+
+        // Past the cap, with both real files changed, and the second embedding
+        // call refused. The first file is inserted with no counts; the second
+        // ends the refresh.
+        for name in 0..10 {
+            let path = root.join(format!("big{:02}.sh", name));
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(900_000)
+                .unwrap();
+        }
+        std::fs::write(root.join("a.sh"), "echo alpha_term alpha_term\n").unwrap();
+        std::fs::write(root.join("m.sh"), "echo mike_term mike_term\n").unwrap();
+        let mut calls = 0;
+        let mut failing = |texts: &[String]| -> Result<Vec<Vec<f32>>, AgentError> {
+            calls += 1;
+            if calls >= 2 {
+                return Err(AgentError::Config("refused".into()));
+            }
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        };
+        assert!(
+            cache.refresh(&root, &mut failing).is_err(),
+            "the refresh should fail"
+        );
+
+        // Back under the cap, as if the agent deleted the generated files.
+        for name in 0..10 {
+            std::fs::remove_file(root.join(format!("big{:02}.sh", name))).unwrap();
+        }
+        let index = cache.refresh(&root, &mut encode).unwrap();
+        let mut crossed: Vec<(String, String)> = Vec::new();
+        for (term, postings) in &index.lexical.postings {
+            for (chunk, _) in postings {
+                let chunk = &index.chunks[*chunk as usize];
+                if !chunk.content.to_lowercase().contains(term.as_str()) {
+                    crossed.push((term.clone(), chunk.file_path.clone()));
+                }
+            }
+        }
+        let lengths = index.lexical.lengths.len();
+        let chunks = index.chunks.len();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            crossed.is_empty(),
+            "postings point at the wrong chunks: {:?}",
+            crossed
+        );
+        assert_eq!(lengths, chunks, "the index came back with half the counts");
+    }
+
+    #[test]
+    fn a_changed_file_keeps_the_lexical_index_aligned_with_the_chunks() {
+        // The posting lists carry chunk indices into a vector the refresh
+        // rebuilds. If the two came out of step, every result would name the
+        // wrong file, and nothing in a score would show it.
+        let root = sample_tree(
+            "align",
+            &[
+                ("one.rs", "fn one() { lonely_term(); }\n"),
+                ("two.rs", "fn two() {}\n"),
+            ],
+        );
+        let mut cache = CachedRepository::default();
+        let mut encode = |texts: &[String]| -> Result<Vec<Vec<f32>>, AgentError> {
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        };
+        let first = cache.refresh(&root, &mut encode).unwrap();
+        assert_eq!(first.lexical.lengths.len(), first.chunks.len());
+        std::fs::write(
+            root.join("one.rs"),
+            "fn one() {}\nfn also() { lonely_term(); }\nfn third() {}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("three.rs"), "fn three() { another(); }\n").unwrap();
+        let second = cache.refresh(&root, &mut encode).unwrap();
+        assert_eq!(second.lexical.lengths.len(), second.chunks.len());
+        // The term is in one chunk, and that chunk must be the one holding it.
+        let postings = second
+            .lexical
+            .postings
+            .get("lonely_term")
+            .expect("the term is indexed");
+        for (chunk, _) in postings {
+            assert!(
+                second.chunks[*chunk as usize]
+                    .content
+                    .contains("lonely_term"),
+                "posting points at {:?}",
+                second.chunks[*chunk as usize].file_path
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What the fusion is worth, measured, including where it is worth nothing.
+    ///
+    /// Two query families, because neither alone would be honest. The doc
+    /// comments are many and were written by nobody for this test, but their
+    /// words are literally in the chunk they ask for, so they flatter keyword
+    /// matching. The intent queries describe what the code does instead of
+    /// quoting it, which is the case embeddings exist for, but there are twelve.
+    ///
+    /// What both families agree on, and what this asserts: fusing is better than
+    /// the embedding ranking alone, by about 24 queries of 250 and 0.08 of mean
+    /// reciprocal rank on the doc comments, and by one query of twelve on the
+    /// intent set. That is the comparison that matters, because the embedding
+    /// ranking alone is what this tool shipped before.
+    ///
+    /// What they do not agree on, and what this deliberately does not assert:
+    /// whether fusing beats the keyword ranking alone. On the doc comments the
+    /// keyword ranking is ahead on mean reciprocal rank and a single query
+    /// behind on recall; on the intent queries the two are identical. Keywords
+    /// alone would also mean no `similarity` to report and nothing for a query
+    /// that shares no word with the code it wants, so the fusion is the choice
+    /// that does not bet on one family being the real one. Anyone with a better
+    /// query set should run this and decide again.
+    ///
+    /// Ignored by default because it loads the embedding model, which the test
+    /// gate does not download. Run it with:
+    ///
+    /// ```text
+    /// cargo test --lib code_search::tests::fusing -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "requires live provider credentials or downloaded model; run explicitly with --ignored"]
+    fn fusing_beats_the_embedding_ranking() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let index = CodeSearchIndex::build(&root).expect("index this crate");
+        let queries = judged_queries(&root);
+        let intent: Vec<&Judged> = queries.iter().filter(|judged| judged.line == 0).collect();
+        // The one number sold as calibrated has to stay inside the range the
+        // output legend promises. It was the cosine times the ranking boost, so
+        // a definition outside a test directory reported 1.149 out of 1.
+        for judged in &queries {
+            for result in index.search(&judged.query, 5) {
+                let similarity = result.similarity.expect("the model ran");
+                assert!(
+                    (0.0..=1.0).contains(&similarity),
+                    "similarity {} is outside 0 to 1 for {:?}",
+                    similarity,
+                    judged.query
+                );
+            }
+        }
+        assert!(
+            queries.len() > 100 && intent.len() > 8,
+            "too few judged queries to mean anything: {} and {}",
+            queries.len(),
+            intent.len()
+        );
+
+        // 0 is the dense ranking alone. A weight far above any rank reward is the
+        // lexical ranking alone, give or take chunks that neither reached.
+        const DENSE_ONLY: f32 = 0.0;
+        const LEXICAL_ONLY: f32 = 1_000.0;
+        let sweep = |queries: &[&Judged], label: &str| -> Vec<(f32, usize, f64)> {
+            eprintln!("{} ({} queries)", label, queries.len());
+            [DENSE_ONLY, 0.5, LEXICAL_WEIGHT, 2.0, 6.0, LEXICAL_ONLY]
+                .iter()
+                .map(|&weight| {
+                    let (hits, mrr) = measure(&index, queries, |index, query, k| {
+                        let pool = fusion_pool(k, index.chunks.len());
+                        let mut cosines = Vec::new();
+                        let mut dense = index.dense_scores(query, &mut cosines);
+                        select_top_k(&mut dense, pool);
+                        let mut lexical = index.lexical.score(query, &index.boosts);
+                        select_top_k(&mut lexical, pool);
+                        if lexical
+                            .first()
+                            .is_none_or(|(_, best)| *best < MIN_LEXICAL_EVIDENCE)
+                        {
+                            lexical.clear();
+                        }
+                        if lexical.is_empty() {
+                            return index.results(&dense, k, None);
+                        }
+                        let mut scored = fuse(&dense, &lexical, weight);
+                        select_top_k(&mut scored, k);
+                        index.results(&scored, k, None)
+                    });
+                    eprintln!(
+                        "  lexical weight {:>7.2}: recall@5 {:>3}/{} MRR {:.4}",
+                        weight,
+                        hits,
+                        queries.len(),
+                        mrr
+                    );
+                    (weight, hits, mrr)
+                })
+                .collect()
+        };
+        let pick = |sweep: &[(f32, usize, f64)], weight: f32| -> (usize, f64) {
+            let found = sweep
+                .iter()
+                .find(|(swept, _, _)| (*swept - weight).abs() < f32::EPSILON)
+                .expect("weight was swept");
+            (found.1, found.2)
+        };
+
+        let all: Vec<&Judged> = queries.iter().collect();
+        let documented = sweep(&all, "doc comments");
+        let (dense_hits, dense_mrr) = pick(&documented, DENSE_ONLY);
+        let (fused_hits, fused_mrr) = pick(&documented, LEXICAL_WEIGHT);
+        assert!(
+            fused_hits > dense_hits + 10,
+            "fusing found little the dense ranking missed: {} vs {}",
+            fused_hits,
+            dense_hits
+        );
+        assert!(
+            fused_mrr > dense_mrr + 0.04,
+            "fusing ranked little better than the dense half: {:.4} vs {:.4}",
+            fused_mrr,
+            dense_mrr
+        );
+
+        let intents = sweep(&intent, "intent");
+        let (dense_found, dense_mrr) = pick(&intents, DENSE_ONLY);
+        let (_, lexical_mrr) = pick(&intents, LEXICAL_ONLY);
+        let (fused_found, fused_mrr) = pick(&intents, LEXICAL_WEIGHT);
+        assert!(
+            fused_found > dense_found && fused_mrr > dense_mrr,
+            "on queries that do not quote the code, fusing is no better than the \
+             embeddings alone: dense {} at {:.4}, fused {} at {:.4}",
+            dense_found,
+            dense_mrr,
+            fused_found,
+            fused_mrr
+        );
+        assert!(
+            fused_mrr >= lexical_mrr,
+            "on queries that do not quote the code, the keyword ranking alone is \
+             ahead: {:.4} against {:.4} — read this test's own doc comment before \
+             changing the weight, and bring a bigger query set",
+            lexical_mrr,
+            fused_mrr
+        );
+    }
 
     #[test]
     fn a_multibyte_character_does_not_panic_the_chunker() {
@@ -1327,6 +2688,7 @@ class Foo:
                 language: Some("rust".into()),
             },
             score: 0.95,
+            similarity: Some(0.42),
         }];
         let formatted = format_results("main function", &results);
         assert!(formatted.contains("src/main.rs"));
