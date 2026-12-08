@@ -221,6 +221,17 @@ Keep working and decide inside the current round.",
     }
 }
 
+/// Opening tag of a goal round block.
+///
+/// Public because `anchor::is_host_written` has to recognise one: a goal round
+/// arrives on the `user` role, and recovering it as the request that started the
+/// session would replace the user's words with rupi's. It used to be spelled out
+/// again there as a literal, which is two sources of truth for one tag.
+pub const ROUND_OPEN: &str = "<goal_round>";
+
+/// Closing tag of a goal round block.
+pub const ROUND_CLOSE: &str = "</goal_round>";
+
 /// Render the continuation prompt for one goal round.
 ///
 /// The round counter tells the model how much budget is left. The instruction to
@@ -228,9 +239,9 @@ Keep working and decide inside the current round.",
 /// exactly what a summary degrades, so the model must not trust it.
 pub fn render_round_prompt(objective: &str, round: u32, max_rounds: u32) -> String {
     format!(
-        "<goal_round>\n\
-Objective: {}\n\
-Round: {}/{}\n\n\
+        "{open}\n\
+Objective: {objective}\n\
+Round: {round}/{max_rounds}\n\n\
 Continue working toward the objective in this same session. Treat the current workspace, the \
 tool results, and the files on disk as authoritative. Inspect them instead of assuming that \
 earlier narration is still current. Make concrete progress and verify the result.\n\n\
@@ -238,8 +249,12 @@ Before you claim completion, gather evidence that the WHOLE objective is achieve
 `goal` tool with operation \"complete\" and this round number. If work remains, leave the goal \
 active and keep going. If you cannot proceed, call the `goal` tool with operation \"block\" and \
 give the reason.\n\
-</goal_round>",
-        objective, round, max_rounds
+{close}",
+        open = ROUND_OPEN,
+        close = ROUND_CLOSE,
+        objective = objective,
+        round = round,
+        max_rounds = max_rounds,
     )
 }
 

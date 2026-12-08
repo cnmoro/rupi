@@ -491,13 +491,18 @@ pub fn repair_tool_pairing(messages: &mut Vec<Message>) -> usize {
 /// Converted rather than dropped. A transcript from another agent records its calls
 /// as text on the assistant message, so its results are legitimately unmatched here
 /// and deleting them would lose real content.
+/// What a demoted tool result is labelled with.
+///
+/// rupi writes this, not the user, and `crate::anchor::is_host_written` reads it.
+/// Without that, a resume that demoted an orphan result could hand `recover_anchor`
+/// the contents of a file the agent read as "the request that started this session",
+/// and re-emit it under framing that tells the model to trust it.
+pub const DEMOTED_TOOL_RESULT_PREFIX: &str = "[tool result, its call is no longer in context]";
+
 fn demote_tool_result(msg: &mut Message) {
     msg.role = "user".to_string();
     msg.tool_call_id = None;
-    msg.content = format!(
-        "[tool result, its call is no longer in context]\n{}",
-        msg.content
-    );
+    msg.content = format!("{}\n{}", DEMOTED_TOOL_RESULT_PREFIX, msg.content);
 }
 
 /// One stored `message` line as the message the agent holds.

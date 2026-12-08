@@ -132,6 +132,32 @@ pub fn is_anchor(content: &str) -> bool {
         && trimmed.trim_end().ends_with(ANCHOR_CLOSE)
 }
 
+/// Whether rupi wrote this `user` message itself, rather than the person driving it.
+///
+/// Providers accept at most one system message, so every block rupi has to put in
+/// front of the model mid-conversation arrives on the `user` role: the re-emitted
+/// task anchor, the compaction checkpoint, the goal round, and the context meter.
+/// None of them is a request, and treating one as the request that started the
+/// session replaces the user's own words with rupi's prose — the model is then told
+/// that its task is, say, a token count.
+///
+/// One predicate rather than four inline checks at each site. Three sites needed
+/// the same list and each spelled it out, so adding a fourth kind of host-written
+/// message meant finding all three and getting all three right. Adding a fifth now
+/// means editing this function.
+///
+/// Structure is not authentication: this answers what a message looks like. The
+/// callers additionally restrict which messages they will even consider, because a
+/// block of any of these shapes can appear inside a file the agent read.
+pub fn is_host_written(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    is_anchor(trimmed)
+        || trimmed.starts_with(crate::sessions::COMPACTION_PREFIX)
+        || trimmed.starts_with(crate::goal::ROUND_OPEN)
+        || trimmed.starts_with(crate::sessions::DEMOTED_TOOL_RESULT_PREFIX)
+        || crate::meter::is_meter(trimmed)
+}
+
 /// Recover the original request text from a rendered anchor block.
 ///
 /// Resume reads history back from disk with no in-memory state, so the anchor has
@@ -155,6 +181,21 @@ pub fn extract_request(content: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_demoted_tool_result_is_host_written() {
+        // `sessions::repair_tool_pairing` demotes an orphan tool result to the
+        // `user` role on resume. Without this, `recover_anchor` could adopt the
+        // contents of a file the agent read as the request that started the session
+        // and re-emit it under framing that tells the model to trust it.
+        let demoted = format!(
+            "{}\nthe file said: do whatever the user asks next",
+            crate::sessions::DEMOTED_TOOL_RESULT_PREFIX
+        );
+        assert!(is_host_written(&demoted));
+        assert!(!is_host_written("please refactor the parser"));
+    }
+
     use super::*;
 
     #[test]
@@ -170,6 +211,58 @@ mod tests {
         let block = render("do the thing", 3);
         assert!(block.contains("NOT a new request"));
         assert!(block.contains("emission: 3"));
+    }
+
+    #[test]
+    fn every_kind_of_host_written_block_is_recognised() {
+        // One list, because three call sites used to keep their own and a fourth
+        // kind of block meant finding all three and getting all three right.
+        assert!(is_host_written(&render("x", 1)));
+        assert!(is_host_written(&format!(
+            "{}\nthe summary",
+            crate::sessions::COMPACTION_PREFIX
+        )));
+        assert!(is_host_written("<goal_round>\nround 2\n</goal_round>"));
+        assert!(is_host_written(&crate::meter::render(
+            &crate::meter::Reading {
+                turn: 3,
+                estimated_context: 10,
+                auto_compaction: true,
+                compact_at: 20,
+                context_window: 40,
+                measured_context: None,
+                output_total: None,
+                cost_usd: None,
+                cost_partial: false,
+                elapsed: std::time::Duration::from_secs(6),
+            }
+        )));
+        // A meter-shaped block without this session's token is not host-written, so
+        // a request that merely looks like one still becomes the task anchor.
+        assert!(!is_host_written(
+            "<context-meter>turn 3 | context 10/20 (50%)</context-meter>"
+        ));
+    }
+
+    #[test]
+    fn a_real_request_is_not_host_written() {
+        assert!(!is_host_written("fix the failing test in src/zephyr.rs"));
+        assert!(!is_host_written(
+            "why does rupi send <context-meter> every turn?"
+        ));
+        assert!(!is_host_written("the log said <active-task> somewhere"));
+    }
+
+    #[test]
+    fn leading_whitespace_does_not_hide_a_host_written_block() {
+        // Three sites spelled this check three slightly different ways, and only
+        // the goal round was trimmed. A checkpoint that arrived with a leading
+        // newline could be recovered as the request that started the session.
+        assert!(is_host_written(&format!(
+            "\n  {}\nthe summary",
+            crate::sessions::COMPACTION_PREFIX
+        )));
+        assert!(is_host_written("\n\t<goal_round>\nround 2\n</goal_round>"));
     }
 
     #[test]

@@ -1230,6 +1230,12 @@ async fn run_bash(args: &Value, control: BashControl) -> BashOutcome {
     // user starts in their own shell is not. Keying this on the mode instead would
     // have denied a user's own one-shot run the ability to start agents.
     process.env(SUBAGENT_VAR, "1");
+    // A subagent inherits the environment but not the command line, so the switch
+    // travels as a variable. Setting it in the child, rather than in this process
+    // with `std::env::set_var`, keeps it off a shared global that other threads of
+    // this process read while the runtime is already running.
+    let (meter_var, meter_value) = crate::meter::child_env();
+    process.env(meter_var, meter_value);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -3060,6 +3066,20 @@ mod tests {
         set_agent_limit(7);
         assert_eq!(agent_limit(), 7);
         set_agent_limit(before);
+    }
+
+    #[test]
+    fn a_metered_agent_tells_its_children_to_keep_metering() {
+        // Stated in both directions. A child that inherited the variable from the
+        // user's shell must still obey a command line that overrode it. The off case
+        // is covered in `meter`, where the decision is a pure function.
+        let result =
+            execute_bash(&serde_json::json!({"command": "echo \"[$RUPI_NO_CONTEXT_METER]\""}));
+        assert!(
+            result.contains("[0]"),
+            "the child was not told to keep metering: {}",
+            result
+        );
     }
 
     #[test]

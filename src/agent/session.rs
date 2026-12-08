@@ -377,6 +377,7 @@ Guidelines:
     }
 
     prompt.push_str(&subagent_section());
+    prompt.push_str(&crate::meter::prompt_section(crate::meter::enabled()));
 
     // Append context files content
     for cf in context_files {
@@ -447,11 +448,14 @@ pub fn load_context_files(cwd: &str) -> Vec<ContextFile> {
 /// best source because it is exact. Failing that, the first real user message is
 /// the request, skipping checkpoints and anchors, which are host-written.
 pub fn recover_anchor(messages: &[Message]) -> Option<String> {
-    // Only `user` messages are considered. rupi writes its anchors on that role,
-    // and the restriction is what keeps untrusted content out: a tool result is
-    // role `tool`, so a full anchor block sitting inside a file the agent read, or
-    // a page it fetched, can no longer be adopted as the session's own request and
-    // re-emitted under framing that tells the model to trust it.
+    // Only `user` messages are considered. rupi writes its anchors on that role, and
+    // the restriction keeps most untrusted content out: a tool result is role `tool`,
+    // so a block sitting inside a file the agent read is not a candidate.
+    //
+    // The role alone is not the whole answer. `sessions::repair_tool_pairing` demotes
+    // an orphan tool result to the `user` role on resume, which would put tool output
+    // back in the running. It labels what it demotes, and `is_host_written` reads
+    // that label, so the fallback below skips them too.
     for msg in messages.iter().rev() {
         if msg.role != "user" {
             continue;
@@ -465,13 +469,12 @@ pub fn recover_anchor(messages: &[Message]) -> Option<String> {
     messages
         .iter()
         .find(|m| {
+            // Checkpoints, anchors, goal rounds, demoted tool results and context
+            // meters are host-written and all arrive on the user role. Without this
+            // any of them could be recovered as "the request that started this
+            // session" once a compaction dropped the real one.
             m.role == "user"
-                && !crate::anchor::is_anchor(&m.content)
-                && !m.content.starts_with(sessions::COMPACTION_PREFIX)
-                // Goal rounds are host-written and arrive on the user role too.
-                // Without this they could be recovered as "the request that
-                // started this session" once a compaction dropped the real one.
-                && !m.content.trim_start().starts_with("<goal_round>")
+                && !crate::anchor::is_host_written(&m.content)
                 && !m.content.trim().is_empty()
         })
         .map(|m| m.content.clone())
@@ -530,13 +533,95 @@ pub struct AgentSession {
     task_anchor: RwLock<Option<String>>,
     /// How many times the anchor has been re-emitted into the conversation.
     anchor_emissions: RwLock<u32>,
-    /// Tool results stored since the last user-role message.
+    /// Tool results stored since the last instruction from the user.
+    ///
+    /// Counts tool results, not messages, so the context meter appended between
+    /// them does not reset it. A meter is not an instruction, and treating one as a
+    /// user turn would stop the anchor from ever being re-stated.
     ///
     /// Drives the tail re-emission: appending at the end costs nothing in cache
     /// terms, while inserting in the middle would invalidate every token after it.
     tool_results_since_user: RwLock<u32>,
+    /// What the context meter reports: round trips, money and wall time.
+    ///
+    /// Session-scoped rather than per prompt, because the thing the meter measures
+    /// is the conversation, and that spans every prompt until a `reset`. A counter
+    /// that restarted at each prompt would tell an interactive user's model it was
+    /// on turn 1 with a conversation a hundred turns deep.
+    meter_state: RwLock<MeterState>,
     /// Session-scoped state for the stateful tools (`todo_write` and `goal`).
     tool_context: tools::ToolContext,
+}
+
+/// Running totals behind the context meter.
+///
+/// The totals live here and the rendered line is stored in the conversation like any
+/// other message. Building it fresh for each request and never storing it was the
+/// tidier design and the wrong one: a string that can never recur at the end of every
+/// request is exactly what an automatic prefix cache cannot absorb. `crate::meter`
+/// documents the evidence.
+///
+/// Storing it has a price, and it is paid in full here. The meter is a fourth kind of
+/// host-written `user` message, so compaction summarizes it, resume replays it with
+/// an earlier run's turn number and token, and `recover_anchor` must skip it. The
+/// conversation also keeps one obsolete reading per turn, bounded by compaction.
+#[derive(Debug, Clone)]
+struct MeterState {
+    /// Readings taken since the session started, or since the last `reset`.
+    ///
+    /// On resume it is seeded from the highest turn stamped on the readings already
+    /// in the history, so the numbers keep rising across a restart. Counting messages
+    /// instead made them fall: a compaction drops most of the assistant messages and
+    /// keeps the readings in the tail.
+    turn: u64,
+    /// Money spent, summed over the responses whose provider priced them.
+    ///
+    /// `None` until one response carries a price. A provider that never prices its
+    /// responses leaves the field out of the line rather than reporting `$0.00`,
+    /// which would read as "this run is free".
+    cost_usd: Option<f64>,
+    /// Whether some response carried no price, which makes `cost_usd` a floor.
+    ///
+    /// A mid-session `/model` switch, or a gateway falling back to an upstream that
+    /// does not price, leaves a sum that is missing turns and looks like a total.
+    cost_partial: bool,
+    /// Input tokens the provider counted for the most recent response that reported
+    /// usage.
+    ///
+    /// The meter is built before the request it rides on, so the only measurement
+    /// available is the previous turn's. That is what FreeHand reports too: a real
+    /// number one turn stale beats an estimate of the current one.
+    last_measured: Option<u64>,
+    /// Output tokens over every response in this session.
+    ///
+    /// Summed rather than last-only, so it pairs with the money beside it: both
+    /// answer "what has this run produced", and a reader comparing a per-turn count
+    /// with a running total would misread one of them.
+    output_total: Option<u64>,
+    /// When the conversation this meter describes began: when the session object was
+    /// built, or the last `reset`. For the CLI that is the start of the process. Not
+    /// the start of the stored session, which may predate it by days.
+    started_at: std::time::Instant,
+    /// How long the conversation was when the last reading was appended.
+    ///
+    /// The test for "has anything happened since". Zero until the first reading, and
+    /// zero again after a `reset`, so a fresh conversation is never mistaken for one
+    /// whose last turn changed nothing.
+    messages_at_last_reading: usize,
+}
+
+impl Default for MeterState {
+    fn default() -> Self {
+        MeterState {
+            turn: 0,
+            cost_usd: None,
+            cost_partial: false,
+            last_measured: None,
+            output_total: None,
+            started_at: std::time::Instant::now(),
+            messages_at_last_reading: 0,
+        }
+    }
 }
 
 impl AgentSession {
@@ -608,6 +693,7 @@ impl AgentSession {
             task_anchor: RwLock::new(None),
             anchor_emissions: RwLock::new(0),
             tool_results_since_user: RwLock::new(0),
+            meter_state: RwLock::new(MeterState::default()),
             tool_context: tools::ToolContext::new(),
         }
     }
@@ -701,6 +787,33 @@ impl AgentSession {
         // Restore the anchor so a resumed session that compacts again still carries
         // the request it started from.
         *session.task_anchor.write().await = recover_anchor(&messages);
+        // Carry the turn count forward too. The meter describes the conversation,
+        // and a resumed conversation is three hundred messages deep; opening it with
+        // "turn 1" is exactly the thing a session-scoped counter exists to avoid.
+        //
+        // The readings already in the history carry the count, so the highest of them
+        // is where to resume from. Counting assistant messages instead made the
+        // number fall after a compaction, which drops most of them and keeps the
+        // readings in the tail: a conversation at turn 120 reopened at turn 4 with
+        // "turn 118" still visible above it, and the model was told the last line is
+        // the current one. The money and the clock cannot be recovered — they are not
+        // in the transcript — so they restart, and the line calls them "this run".
+        session.meter_state.write().await.turn = messages
+            .iter()
+            // Readings only, and only where a reading can be. A tool result is
+            // stored as the command printed it, and `defuse` rewrites only a tag
+            // carrying this run's own token, so a file holding nothing but a
+            // meter-shaped block comes back verbatim. Without the role test, `cat`
+            // of such a file would set this session's turn counter.
+            .filter(|m| m.role == "user")
+            .filter_map(|m| crate::meter::turn_of(&m.content))
+            .max()
+            // No fallback. The number counts readings, and a conversation recorded
+            // before this feature existed, or recorded with the meter off, has taken
+            // none: its first reading is reading one. Seeding from the assistant
+            // messages instead put a count of something else under a label that says
+            // readings.
+            .unwrap_or(0);
         // Carry the file list forward. Starting empty here would drop it on the
         // first resume, which is when the conversation is least readable.
         *session.compaction_files.write().await =
@@ -731,6 +844,12 @@ impl AgentSession {
     /// reachable through the `read` tool the agent already has, so the context stays
     /// small without losing data.
     async fn store_tool_result(&self, tool_name: &str, result: &str) -> String {
+        // A meter tag cannot survive inside tool output. The system prompt tells the
+        // model that such a line is the harness speaking, so a file the agent reads
+        // or a page it fetches could otherwise put words in the harness's mouth —
+        // and a model that had seen one real meter could be talked into reprinting
+        // its token. The same defence `tools::defuse_notices` gives the bash fence.
+        let result = &crate::meter::defuse(result);
         if result.len() <= MAX_TOOL_RESULT_CHARS {
             return result.to_string();
         }
@@ -964,6 +1083,9 @@ recoverable. Re-run the command if you need it.]",
         *self.task_anchor.write().await = None;
         *self.anchor_emissions.write().await = 0;
         *self.tool_results_since_user.write().await = 0;
+        // The meter describes a conversation. `reset` starts a new one, so the
+        // turn count, the money and the clock all start again with it.
+        *self.meter_state.write().await = MeterState::default();
         self.tool_context.todos.reset();
         *self.auto_compaction_enabled.write().await = true;
         *self.thinking_level.write().await = "off".to_string();
@@ -1397,6 +1519,20 @@ recoverable. Re-run the command if you need it.]",
                 eprintln!("rupi: compaction before request failed: {}", e);
             }
 
+            // Tell the model where the conversation stands, as the last thing added
+            // before the request is built. Appended like any other message, so the
+            // prefix stays append-only and every cache boundary a server writes
+            // still recurs on the next turn.
+            //
+            // Here and not after the tool results, because a queued steer, a
+            // follow-up or a quality correction is drained at the top of this loop
+            // and would land immediately after the meter — two `user` messages in a
+            // row in the stored history, which the shims in front of providers that
+            // require alternating roles reject. Last in means nothing follows it.
+            // It also reads the conversation after this turn's compaction, so the
+            // ratio it reports is the one that survived.
+            self.append_context_meter(epoch).await;
+
             // Build messages: use the cached system prompt (frozen at session creation)
             // to keep the token prefix identical across turns — critical for server-side KV cache reuse.
             let prompt_text = self.system_prompt.read().await.clone();
@@ -1715,6 +1851,30 @@ recoverable. Re-run the command if you need it.]",
                 }
             }
 
+            // Carry this response's usage into the next turn's meter. Done here
+            // rather than in either branch below, so a turn that ends the run counts
+            // towards the money the next prompt in the same session reports.
+            //
+            // Guarded by the epoch for the same reason `record_message` is: `reset`
+            // waits a bounded time for a wedged tool, and a generation that outlived
+            // that wait would otherwise charge its dollars, its output tokens and a
+            // `measured` from a conversation that no longer exists to the fresh one.
+            if epoch == self.epoch() {
+                let mut state = self.meter_state.write().await;
+                if input_tokens > 0 {
+                    state.last_measured = Some(input_tokens);
+                }
+                if output_tokens > 0 {
+                    *state.output_total.get_or_insert(0) += output_tokens;
+                }
+                match total_cost {
+                    Some(spent) => *state.cost_usd.get_or_insert(0.0) += spent,
+                    // A sum missing turns still renders, because a floor is more use
+                    // than nothing, but it is marked so it cannot read as a total.
+                    None => state.cost_partial = true,
+                }
+            }
+
             // Update recent tool calls tracking
             if !tool_calls.is_empty() {
                 let mut recent = self.recent_tool_calls.write().await;
@@ -1969,7 +2129,9 @@ recoverable. Re-run the command if you need it.]",
             // what is kept guarantees a cut exists.
             keep_recent = keep_recent.min(total_tokens / 2);
         }
-        let cut_index = match compaction::find_cut_point(&snipped, keep_recent) {
+        let cut_index = match compaction::find_cut_point(&snipped, keep_recent)
+            .map(|i| compaction::skip_leading_meters(&snipped, i))
+        {
             Some(i) => i,
             None => {
                 {
@@ -2136,6 +2298,16 @@ recoverable. Re-run the command if you need it.]",
             eprintln!("rupi: snipped {} chars from old tool results", removed);
         }
         *self.tool_results_since_user.write().await = 0;
+        // The meter's `measured` is the provider's count for the previous request,
+        // and the previous request was the whole conversation this compaction just
+        // replaced. Carried forward it would sit beside an estimate a tenth its
+        // size and read as a contradiction: "context 12,000/183,616 (6%) | measured
+        // 181,004". Dropping it leaves the field out of one line, and the next
+        // response fills it with a number that describes the conversation that
+        // actually exists.
+        if epoch == self.epoch() {
+            self.meter_state.write().await.last_measured = None;
+        }
 
         // One record, one write. `cut_index` is exactly how many messages this
         // summary replaced, and the checkpoint and anchor travel with it so a crash
@@ -2296,16 +2468,12 @@ recoverable. Re-run the command if you need it.]",
     /// Record the request that the current task is anchored to.
     ///
     /// Host-written blocks are rejected on purpose. A checkpoint, an anchor
-    /// re-emission, and a goal round all arrive on the `user` role because the
-    /// providers accept at most one system message, and letting any of them become
-    /// the anchor would overwrite the real request with rupi's own prose.
+    /// re-emission, a goal round and a context meter all arrive on the `user` role
+    /// because the providers accept at most one system message, and letting any of
+    /// them become the anchor would overwrite the real request with rupi's own prose.
     pub async fn set_task_anchor(&self, request: &str) {
         let trimmed = request.trim();
-        if trimmed.is_empty()
-            || crate::anchor::is_anchor(trimmed)
-            || trimmed.starts_with(sessions::COMPACTION_PREFIX)
-            || trimmed.starts_with("<goal_round>")
-        {
+        if trimmed.is_empty() || crate::anchor::is_host_written(trimmed) {
             return;
         }
         *self.task_anchor.write().await = Some(trimmed.to_string());
@@ -2322,11 +2490,7 @@ recoverable. Re-run the command if you need it.]",
     /// instruction without growing without bound.
     pub async fn append_task_anchor(&self, addition: &str) {
         let trimmed = addition.trim();
-        if trimmed.is_empty()
-            || crate::anchor::is_anchor(trimmed)
-            || trimmed.starts_with(sessions::COMPACTION_PREFIX)
-            || trimmed.starts_with("<goal_round>")
-        {
+        if trimmed.is_empty() || crate::anchor::is_host_written(trimmed) {
             return;
         }
         {
@@ -2390,6 +2554,106 @@ recoverable. Re-run the command if you need it.]",
         self.persist_message(&msg).await;
         self.messages.write().await.push(msg.clone());
         Some(msg)
+    }
+
+    /// The turn the context meter is on, for a caller that wants to show it.
+    ///
+    /// Public because a resumed session seeds this from its loaded history, and
+    /// nothing else can check that it did.
+    pub async fn meter_turn(&self) -> u64 {
+        self.meter_state.read().await.turn
+    }
+
+    /// Append the context meter after a round of tool calls.
+    ///
+    /// Skipped when the message before it is any `user` message that is not itself a
+    /// reading: the user's own request, a re-emitted anchor, a goal round, a drained
+    /// steer, a compaction checkpoint. A reading there would leave two `user` messages in
+    /// a row in the stored history, and some gateways in front of providers that
+    /// require alternating roles reject that. The reading lost that way is one taken
+    /// before any work has happened.
+    ///
+    /// Not skipped when the message before it is an older reading. One path reaches
+    /// that: a forced compaction runs after this function, rebuilds the conversation
+    /// under the reading the refused request was sent with, and goes round the loop
+    /// again. Leaving the old line as the last word told the model "context
+    /// 190,000/183,616 (103%)" about a conversation a tenth that size, and the system
+    /// prompt says the last line is the current one. The pair of `user` messages that
+    /// costs is the same pair a compaction has always stored for its checkpoint and
+    /// anchor.
+    ///
+    /// `messages_at_last_reading` keeps that from running away. A request that fails
+    /// and retries records nothing, so the length is unchanged and no second reading
+    /// is written for it.
+    ///
+    /// Counts a turn only when it renders one, so the numbers the model reads run
+    /// 1, 2, 3 with nothing missing. The count is of readings, not of requests: the
+    /// first request after a user message carries none, and `turn` does not move for
+    /// it.
+    ///
+    /// Epoch-guarded like the usage totals beside it, and re-checked under the lock a
+    /// `reset` would take. A `reset` that lands mid-turn installs a fresh
+    /// `MeterState`, and bumping the counter afterwards would open the new
+    /// conversation at turn 2 with no turn 1 ever written.
+    async fn append_context_meter(&self, epoch: u64) {
+        if !crate::meter::enabled() {
+            return;
+        }
+        let length = {
+            let messages = self.messages.read().await;
+            match messages.last() {
+                None => return,
+                Some(last) if last.role == "user" && !crate::meter::is_meter(&last.content) => {
+                    return
+                }
+                Some(_) => messages.len(),
+            }
+        };
+        if epoch != self.epoch() {
+            return;
+        }
+        let (turn, cost_usd, cost_partial, measured_context, output_total, elapsed) = {
+            let mut state = self.meter_state.write().await;
+            if epoch != self.epoch() || state.messages_at_last_reading == length {
+                return;
+            }
+            state.turn += 1;
+            // The length this call is about to produce, not the one it read. The
+            // reading itself is a message: comparing against the shorter number
+            // would make every retry look like progress and write a second reading
+            // under the first.
+            state.messages_at_last_reading = length + 1;
+            (
+                state.turn,
+                state.cost_usd,
+                state.cost_partial,
+                state.last_measured,
+                state.output_total,
+                state.started_at.elapsed(),
+            )
+        };
+        // The same estimate `should_compact` tests, over the same messages, so the
+        // ratio the model reads is the one that decides whether the next turn is
+        // compacted. It counts the meters already in the history, which is right:
+        // they are part of what the next request sends.
+        let estimated_context = compaction::estimate_total_tokens(&self.messages.read().await);
+        // Carried as two values, not folded into one `Option`. A threshold of zero
+        // is not "no compaction": it is a window at or below the 16,384-token
+        // reserve, where every turn compacts.
+        let line = crate::meter::render(&crate::meter::Reading {
+            turn,
+            estimated_context,
+            auto_compaction: *self.auto_compaction_enabled.read().await,
+            compact_at: compaction::compaction_threshold(self.context_window),
+            context_window: self.context_window,
+            measured_context,
+            output_total,
+            cost_usd,
+            cost_partial,
+            elapsed,
+        });
+        self.record_message(epoch, Message::new("user", &line))
+            .await;
     }
 
     /// Set a goal for durable execution. When set, the agent will loop until

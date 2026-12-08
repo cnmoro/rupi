@@ -8,6 +8,22 @@ use crate::provider::ChatProvider;
 /// Matches little-coder's `preserve_last_n_turns = 6`.
 const SNIP_PRESERVE_TURNS: usize = 6;
 
+/// Whether this message opens a turn.
+///
+/// Everything on the `user` role does, except a context meter reading.
+///
+/// The reading is the one message rupi writes once per round of tool calls. Counted
+/// as a turn, six preserved turns became six tool rounds, and compaction started
+/// gutting the tool results of the work still in progress.
+///
+/// The other things rupi writes on this role still count, as they always have. The
+/// goal round is the one that matters: a durable-goal run is driven by one request
+/// and then by a goal round per round, so excluding those left such a run with a
+/// single turn opener and the snip never ran at all.
+fn opens_a_turn(message: &Message) -> bool {
+    message.role == "user" && !crate::meter::is_meter(&message.content)
+}
+
 /// Snip old tool results: truncates tool-role messages older than the last N turns.
 /// Runs before LLM-based compaction (auto-compact) to reduce token count without API cost.
 /// Keeps first ~40% + last ~30% of each old tool result (preserving beginning and end).
@@ -30,13 +46,13 @@ pub fn snip_old_tool_results(messages: &mut [Message], preserve_turns: usize) ->
     let mut boundary = 0usize;
     let mut found = false;
     for i in (0..messages.len()).rev() {
-        if messages[i].role == "user" {
+        if opens_a_turn(&messages[i]) {
             turn_count += 1;
             if turn_count > preserve_turns {
                 boundary = i;
                 // Advance boundary past this user exchange (assistant + tool messages)
                 let mut next = boundary + 1;
-                while next < messages.len() && messages[next].role != "user" {
+                while next < messages.len() && !opens_a_turn(&messages[next]) {
                     next += 1;
                 }
                 boundary = next;
@@ -166,6 +182,16 @@ pub fn estimate_message_tokens(msg: &Message) -> u64 {
     let mut total = estimate_tokens(&msg.content);
     // Add overhead for message role and structure (~4 tokens)
     total += 4;
+    // Reasoning is sent too. `build_messages` puts `reasoning_content` on every
+    // assistant message, because models like DeepSeek require their own reasoning
+    // back, and on those models it routinely exceeds the visible answer. Left out of
+    // the count, it made the estimate low in one direction only: compaction held off
+    // while the real request grew, until the provider refused it for size and the
+    // overflow path had to rescue the run. The context meter then reported the
+    // shortfall to the model as room it did not have.
+    if let Some(ref reasoning) = msg.reasoning_content {
+        total += estimate_tokens(reasoning);
+    }
     // Tool call payloads add overhead
     if let Some(ref calls) = msg.tool_calls {
         total += (calls.len() as u64) * 12;
@@ -182,9 +208,18 @@ pub fn estimate_total_tokens(messages: &[Message]) -> u64 {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
+/// The estimate at which this window starts compacting.
+///
+/// Public so the context meter can show the model the same number the decision
+/// uses. Two spellings of the threshold would let the meter say there was room on
+/// the turn that compacted.
+pub fn compaction_threshold(context_window: u64) -> u64 {
+    context_window.saturating_sub(RESERVE_TOKENS)
+}
+
 /// Whether compaction should trigger given current token count and context window.
 pub fn should_compact(context_tokens: u64, context_window: u64) -> bool {
-    context_tokens > context_window.saturating_sub(RESERVE_TOKENS)
+    context_tokens > compaction_threshold(context_window)
 }
 
 // ---------------------------------------------------------------------------
@@ -283,6 +318,30 @@ fn legal_cut(messages: &[Message], index: usize) -> bool {
             .as_ref()
             .is_some_and(|calls| !calls.is_empty());
     !opens_calls
+}
+
+/// Move a cut past the readings that would open the kept tail.
+///
+/// A context meter reading first in the kept tail lands directly under the
+/// compaction checkpoint and the re-emitted anchor, which puts three `user` messages
+/// in a row into every later request. It also describes a conversation ten times the
+/// size of the one it now sits in, immediately under a checkpoint that says the old
+/// one is gone.
+///
+/// Done by moving the boundary rather than by refusing cuts next to a reading.
+/// Refusing them leaves almost no legal cut in a metered conversation: a reading is
+/// illegal itself, and the message after it is always the next assistant message, so
+/// the two rules between them rule out every candidate but the first.
+///
+/// The index this returns is the one that is stored and persisted, so a resumed
+/// session rebuilds the same tail. Advancing cannot make the cut illegal: the message
+/// it lands on follows a reading, so it is an assistant message, and the reading
+/// behind it opens no tool calls.
+pub fn skip_leading_meters(messages: &[Message], mut index: usize) -> usize {
+    while index < messages.len() && crate::meter::is_meter(&messages[index].content) {
+        index += 1;
+    }
+    index
 }
 
 /// Find the cut point index: the first message to KEEP.
@@ -428,7 +487,17 @@ pub fn build_summarization_request(
     if let Some(system) = system_prompt {
         request.push(Message::new("system", system));
     }
-    request.extend(region.iter().cloned());
+    // Drop the readings the region ends with. The instruction below is a `user`
+    // message, and a reading is one too, so leaving them there ends this request with
+    // two `user` messages in a row — the shape the gateways that require alternating
+    // roles reject. Dropping from the end only: the result is still a prefix of the
+    // prefix the last routed request sent, so the provider still serves the replay
+    // from its cache.
+    let mut end = region.len();
+    while end > 0 && crate::meter::is_meter(&region[end - 1].content) {
+        end -= 1;
+    }
+    request.extend(region[..end].iter().cloned());
     request.push(Message::new("user", COMPACTION_INSTRUCTION));
     request
 }
@@ -916,7 +985,8 @@ rely on any of it.\n\n",
     let tail: Vec<&Message> = region
         .iter()
         .rev()
-        .filter(|m| (m.role == "assistant" || m.role == "user") && !m.content.trim().is_empty())
+        .filter(|m| m.role == "assistant" || opens_a_turn(m))
+        .filter(|m| !m.content.trim().is_empty())
         .take(3)
         .collect();
     if tail.is_empty() {
@@ -1750,6 +1820,157 @@ mod tests {
     }
 
     // ---- snip ----
+
+    /// One round of tool calls, as a metered session stores it.
+    fn metered_round(body: &str) -> Vec<Message> {
+        let mut assistant = Message::new("assistant", "");
+        assistant.tool_calls = Some(Vec::new());
+        vec![
+            assistant,
+            Message::new("tool", body),
+            Message::new(
+                "user",
+                &crate::meter::render(&crate::meter::Reading {
+                    turn: 1,
+                    estimated_context: 1_000,
+                    auto_compaction: true,
+                    compact_at: 183_616,
+                    context_window: 200_000,
+                    measured_context: None,
+                    output_total: None,
+                    cost_usd: None,
+                    cost_partial: false,
+                    elapsed: std::time::Duration::from_secs(1),
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_mechanical_checkpoint_does_not_narrate_the_readings() {
+        // The fallback quotes the last three things said in the replaced span, and it
+        // runs when the summarizer failed — so that quote is the checkpoint's only
+        // real content. In a metered run the last three were reading, answer,
+        // reading.
+        let body = "x".repeat(600);
+        let mut region = vec![Message::new("user", "find the bug")];
+        for _ in 0..3 {
+            region.extend(metered_round(&body));
+            region.push(Message::new(
+                "assistant",
+                "I am still looking at the parser",
+            ));
+        }
+        let checkpoint = mechanical_checkpoint(&region);
+        let work = checkpoint
+            .split("## Current Work")
+            .nth(1)
+            .expect("the section exists");
+        assert!(
+            !work.contains(crate::meter::METER_PHRASE),
+            "the checkpoint narrates the meter instead of the work: {}",
+            work
+        );
+        assert!(
+            work.contains("still looking at the parser"),
+            "the checkpoint narrates nothing: {}",
+            work
+        );
+    }
+
+    #[test]
+    fn a_cut_never_opens_the_kept_tail_with_a_reading() {
+        // A reading first in the kept tail lands under the checkpoint and the
+        // re-emitted anchor: three `user` messages in a row in every later request,
+        // the first of them describing a conversation that no longer exists.
+        let body = "x".repeat(4_000);
+        let mut messages = vec![Message::new("user", "do the work")];
+        for _ in 0..10 {
+            messages.extend(metered_round(&body));
+        }
+        for budget in [500, 2_000, 4_000, 8_000, 20_000] {
+            let Some(cut) = find_cut_point(&messages, budget) else {
+                continue;
+            };
+            let cut = skip_leading_meters(&messages, cut);
+            assert!(
+                messages
+                    .get(cut)
+                    .is_none_or(|m| !crate::meter::is_meter(&m.content)),
+                "budget {} keeps a tail that opens with a reading",
+                budget
+            );
+            assert!(
+                cut > 0 && cut <= messages.len(),
+                "budget {} cut {}",
+                budget,
+                cut
+            );
+        }
+    }
+
+    #[test]
+    fn the_summarizer_request_does_not_end_with_two_user_messages() {
+        // The instruction is a `user` message and so is a reading.
+        let body = "x".repeat(400);
+        let mut region = vec![Message::new("user", "do the work")];
+        region.extend(metered_round(&body));
+        assert!(crate::meter::is_meter(&region.last().unwrap().content));
+
+        let request = build_summarization_request(Some("system"), &region);
+        for pair in request.windows(2) {
+            assert!(
+                !(pair[0].role == "user" && pair[1].role == "user"),
+                "two user messages in a row: {:?} then {:?}",
+                pair[0].content,
+                pair[1].content
+            );
+        }
+        assert_eq!(request.last().unwrap().content, COMPACTION_INSTRUCTION);
+    }
+
+    #[test]
+    fn a_goal_round_is_still_a_turn() {
+        // A durable-goal run is driven by one request and then by a goal round per
+        // round. Stop counting those and such a run has a single turn opener, so the
+        // snip never reaches its threshold and never runs — on exactly the unattended
+        // long run it exists for.
+        let body = "x".repeat(4_000);
+        let mut messages = vec![Message::new("user", "reach the goal")];
+        for round in 1..=10 {
+            messages.extend(metered_round(&body));
+            messages.push(Message::new(
+                "user",
+                &crate::goal::render_round_prompt("reach the goal", round, 40),
+            ));
+        }
+        assert!(
+            snip_old_tool_results(&mut messages, 6) > 0,
+            "a goal run never snips"
+        );
+    }
+
+    #[test]
+    fn a_reading_is_not_a_turn() {
+        // The meter writes on the `user` role once per round of tool calls. Counted
+        // as turns, six preserved turns became six tool rounds, and the work still in
+        // progress had its tool results gutted.
+        let body = "x".repeat(4_000);
+        let mut metered = vec![Message::new("user", "do the work")];
+        for _ in 0..10 {
+            metered.extend(metered_round(&body));
+        }
+        let mut plain = vec![Message::new("user", "do the work")];
+        for _ in 0..10 {
+            plain.extend(metered_round(&body).into_iter().take(2));
+        }
+
+        assert_eq!(
+            snip_old_tool_results(&mut metered, 6),
+            snip_old_tool_results(&mut plain, 6),
+            "the readings changed how much of the conversation is preserved"
+        );
+    }
 
     #[test]
     fn test_snip_old_tool_results_short_conversation() {

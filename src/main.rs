@@ -31,6 +31,9 @@ async fn main() {
     }
     tools::set_bash_timeout_max(cli.bash_timeout_max);
     tools::set_bash_timeout_default(cli.bash_timeout_default);
+    // Before any session: the system prompt that explains the meter and the line
+    // itself read the same flag, so neither can be built without the other.
+    rupi::meter::set_enabled(!cli.no_context_meter);
     rupi::provider::openai::set_stream_idle_timeout(cli.stream_idle_timeout);
     // An agent that another agent started is told so, and is not given the
     // instructions for starting agents of its own. The answer comes from the

@@ -67,6 +67,21 @@ pub struct Cli {
     #[arg(long, env = "RUPI_BASH_TIMEOUT_DEFAULT", default_value_t = 30)]
     pub bash_timeout_default: u64,
 
+    /// Stop telling the model how much of its context window the conversation uses.
+    ///
+    /// The meter is on by default. Turning it off restores the earlier behaviour,
+    /// in which the agent discovered that its context was full by finding its
+    /// history already summarized.
+    #[arg(
+        long,
+        env = "RUPI_NO_CONTEXT_METER",
+        value_parser = parse_switch,
+        num_args = 0..=1,
+        default_value = "false",
+        default_missing_value = "true",
+    )]
+    pub no_context_meter: bool,
+
     /// Seconds of silence mid-stream before the provider request is failed
     #[arg(long, env = "RUPI_STREAM_IDLE_TIMEOUT", default_value_t = 120)]
     pub stream_idle_timeout: u64,
@@ -113,6 +128,27 @@ pub struct Cli {
     /// Opencode provider variant: "go" (default) or "zen"
     #[arg(long, default_value = "go")]
     pub opencode_provider: String,
+}
+
+/// Read an on/off switch the way a person writes one.
+///
+/// clap's own boolean parser takes `true` and `false` and nothing else, so
+/// `RUPI_NO_CONTEXT_METER=1` did not merely fail to turn the meter off: it refused
+/// the whole command line and rupi exited before doing any work. An environment
+/// variable is written by hand far more often than a flag is, and `1` is how people
+/// write one.
+///
+/// An empty value means the variable is present but unset, which is how a shell
+/// leaves `FOO=` behind. That is "off", not an error.
+pub(crate) fn parse_switch(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "y" | "on" => Ok(true),
+        "" | "0" | "false" | "no" | "n" | "off" => Ok(false),
+        other => Err(format!(
+            "expected one of true, false, 1, 0, yes, no, on, off; got {:?}",
+            other
+        )),
+    }
 }
 
 impl Cli {
@@ -170,6 +206,38 @@ mod tests {
         assert_eq!(cli.mode(), "once");
         let cli = Cli::parse_from(["rupi", "--raw", "--prompt", "do the work"]);
         assert_eq!(cli.mode(), "once");
+    }
+
+    #[test]
+    fn the_context_meter_is_on_unless_the_flag_turns_it_off() {
+        assert!(!Cli::parse_from(["rupi"]).no_context_meter);
+        assert!(Cli::parse_from(["rupi", "--no-context-meter"]).no_context_meter);
+        assert!(Cli::parse_from(["rupi", "--no-context-meter", "true"]).no_context_meter);
+        assert!(!Cli::parse_from(["rupi", "--no-context-meter", "false"]).no_context_meter);
+    }
+
+    #[test]
+    fn an_optional_value_does_not_swallow_the_next_flag() {
+        // `num_args = 0..=1` is what lets the flag stand alone. It must not take
+        // the flag that follows it as its value and leave rupi waiting on stdin
+        // instead of answering the prompt.
+        let cli = Cli::parse_from(["rupi", "--no-context-meter", "-p", "do the work"]);
+        assert!(cli.no_context_meter);
+        assert_eq!(cli.prompt.as_deref(), Some("do the work"));
+        assert_eq!(cli.mode(), "once");
+    }
+
+    #[test]
+    fn a_switch_takes_every_spelling_a_person_writes() {
+        // `RUPI_NO_CONTEXT_METER=1` used to refuse the whole command line, so rupi
+        // exited without doing any work rather than turning one line off.
+        for on in ["1", "true", "TRUE", "yes", "y", "on", " On "] {
+            assert_eq!(parse_switch(on), Ok(true), "{:?}", on);
+        }
+        for off in ["", "0", "false", "no", "n", "off", " OFF "] {
+            assert_eq!(parse_switch(off), Ok(false), "{:?}", off);
+        }
+        assert!(parse_switch("maybe").is_err());
     }
 
     #[test]
