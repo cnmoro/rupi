@@ -1718,6 +1718,12 @@ const GREP_MAX_LINE_BYTES: usize = 2000;
 /// tree of minified bundles prints.
 const MAX_SEARCH_BYTES: usize = 8 * 1024 * 1024;
 
+/// Room left under `GREP_MAX_BYTES` for the trailing notes block.
+///
+/// The notes are appended after the loop has stopped, so the ceiling has to
+/// have been held low enough to fit them.
+const NOTE_SLACK: usize = 512;
+
 /// Longest whole result the `grep` tool returns, in bytes.
 ///
 /// `head_limit` goes to 2000, so a per-line bound alone still allows four
@@ -1984,14 +1990,26 @@ fn execute_grep(args: &Value) -> String {
 
     match output_within(cmd, search_limit()) {
         Ran::Finished(output) => {
-            let text = if !output.stdout.is_empty() {
-                String::from_utf8_lossy(&output.stdout).to_string()
-            } else if !output.stderr.is_empty() {
-                String::from_utf8_lossy(&output.stderr).to_string()
-            } else {
-                String::new()
-            };
-            grep_result(&text, head, mode)
+            if !output.stdout.is_empty() {
+                return grep_result(&String::from_utf8_lossy(&output.stdout), head, mode);
+            }
+            // What the program said when it had nothing to show. Reported as a
+            // search result it collected grep's advice, and a failure that
+            // printed nothing at all came back as "No matches found." -- an
+            // answer, when the truth was that no search happened.
+            //
+            // `rg` and `grep` both exit 1 for "searched, found nothing", which
+            // is a result and not a failure. Anything else is a failure.
+            if !searched_cleanly(&output.status) {
+                let said = String::from_utf8_lossy(&output.stderr);
+                let said = said.trim();
+                return if said.is_empty() {
+                    format!("Error: rg exited with {}", output.status)
+                } else {
+                    format!("Error: rg: {}", said)
+                };
+            }
+            grep_result("", head, mode)
         }
         // Falling back to `grep` here would point a second program at the same
         // unanswering path and wait another minute for the same outcome.
@@ -2026,8 +2044,16 @@ fn execute_grep(args: &Value) -> String {
 
             match output_within(cmd, search_limit()) {
                 Ran::Finished(o) => {
-                    let text = String::from_utf8_lossy(&o.stdout).to_string();
-                    grep_result(&text, head, mode)
+                    if o.stdout.is_empty() && !searched_cleanly(&o.status) {
+                        let said = String::from_utf8_lossy(&o.stderr);
+                        let said = said.trim();
+                        return if said.is_empty() {
+                            format!("Error: grep exited with {}", o.status)
+                        } else {
+                            format!("Error: grep: {}", said)
+                        };
+                    }
+                    grep_result(&String::from_utf8_lossy(&o.stdout), head, mode)
                 }
                 Ran::Incomplete { note, partial } => {
                     search_incomplete("grep", &note, &partial, |text| {
@@ -2048,6 +2074,14 @@ fn execute_grep(args: &Value) -> String {
 /// reason about. The previous byte truncation also used `String::truncate`, which
 /// panics when the cut lands inside a multi-byte character — so a search over any
 /// file with non-ASCII content could take down the tool call.
+/// Whether a search program ran to the end, matches or no matches.
+///
+/// `rg` and `grep` exit 1 for "searched, found nothing", which is a result.
+/// Anything else is a failure, and must not be reported as an empty answer.
+fn searched_cleanly(status: &std::process::ExitStatus) -> bool {
+    status.success() || status.code() == Some(1)
+}
+
 fn grep_result(text: &str, head: usize, mode: &str) -> String {
     let trimmed = text.trim_end_matches('\n');
     if trimmed.is_empty() {
@@ -2078,7 +2112,7 @@ fn grep_result(text: &str, head: usize, mode: &str) -> String {
     let mut clipped = 0;
     let mut dropped = 0;
     let mut cut_short = false;
-    for (n, line) in all.iter().take(head).enumerate() {
+    for line in all.iter().take(head) {
         let body = if line.len() <= GREP_MAX_LINE_BYTES {
             Kept::Whole(line)
         } else if cuttable {
@@ -2095,14 +2129,16 @@ fn grep_result(text: &str, head: usize, mode: &str) -> String {
         };
         // Measured before appending, so the ceiling is a ceiling. Checking at
         // the top of the loop let the last line cross it.
-        let would_be = out.len() + usize::from(n > 0) + text.len() + marker.len() + 32;
+        let would_be = out.len() + usize::from(shown > 0) + text.len() + marker.len() + NOTE_SLACK;
         if shown > 0 && would_be > GREP_MAX_BYTES {
             cut_short = true;
             break;
         }
-        // `n > 0`, not `!out.is_empty()`: an empty first line is still a line,
-        // and the index is what says whether a separator belongs here.
-        if n > 0 {
+        // `shown > 0`, not `!out.is_empty()`: an empty first line is still a
+        // line and must get a separator after it. Not `n > 0` either, because a
+        // line dropped by the branch above never reached `out`, and a separator
+        // for it opened the result with a blank path.
+        if shown > 0 {
             out.push('\n');
         }
         out.push_str(text);
@@ -2115,9 +2151,24 @@ fn grep_result(text: &str, head: usize, mode: &str) -> String {
 
     let mut notes = Vec::new();
     // `shown`, not `shown + dropped`: a line left out is a line the reader does
-    // not have, whichever reason took it. The note below names the reason.
+    // not have, whichever reason took it. The notes below name the reason.
     if shown < total || cut_short {
-        notes.push(format!("{} of {} lines shown.{}", shown, total, advice));
+        let why = if cut_short {
+            // The advice for `head` is wrong here. The caller already caps
+            // `head_limit`, and raising it returns a byte-identical result, so
+            // a model told to raise it burns a turn finding that out.
+            format!(
+                " The result reached its {} byte limit. Narrow the pattern or the path.",
+                GREP_MAX_BYTES
+            )
+        } else if shown == 0 && dropped > 0 {
+            // Nothing was shown and nothing was cut for length: raising
+            // `head_limit` would return the same empty body.
+            " Narrow the pattern or the path.".to_string()
+        } else {
+            advice.to_string()
+        };
+        notes.push(format!("{} of {} lines shown.{}", shown, total, why));
     }
     if clipped > 0 {
         notes.push(format!(
@@ -2133,6 +2184,10 @@ fn grep_result(text: &str, head: usize, mode: &str) -> String {
     }
     if notes.is_empty() {
         return out;
+    }
+    if out.is_empty() {
+        // Nothing survived. A leading newline here reads as one empty result.
+        return format!("... [{}]", notes.join(" "));
     }
     format!("{}\n... [{}]", out, notes.join(" "))
 }
@@ -2171,15 +2226,27 @@ fn capped_file_list(text: &str) -> String {
     // longer than the whole budget has no boundary to cut on, so it is dropped
     // rather than returned in half.
     let end = floor_boundary(text, FIND_MAX_BYTES);
-    let kept = match text[..end].rfind('\n') {
-        Some(i) => &text[..i + 1],
+    if let Some(i) = text[..end].rfind('\n') {
+        return format!(
+            "{}... [{} results total, truncated]",
+            &text[..i + 1],
+            text.lines().count()
+        );
+    }
+    // No newline inside the budget means the FIRST path alone is longer than
+    // the whole budget. Returning the prefix handed back half a path, which
+    // names somewhere else; returning nothing threw away every short path
+    // behind it. Leave that one out and carry on, the way `grep_result` does.
+    let total = text.lines().count();
+    let rest = match text.find('\n') {
+        Some(i) => &text[i + 1..],
         None => "",
     };
-    format!(
-        "{}... [{} results total, truncated]",
-        kept,
-        text.lines().count()
-    )
+    if rest.trim().is_empty() {
+        return format!("... [{} results total, truncated]", total);
+    }
+    let shown = capped_file_list(rest);
+    format!("{}\n... [1 path too long to print, left out]", shown)
 }
 
 fn execute_find(args: &Value) -> String {
@@ -3440,6 +3507,151 @@ mod tests {
         let spaced = b"/tmp/a file \n";
         let listed = search_incomplete("fd", "was stopped", spaced, capped_file_list);
         assert!(listed.starts_with("/tmp/a file \n[fd"), "{:?}", listed);
+    }
+
+    #[test]
+    fn a_dropped_first_result_does_not_leave_a_blank_line_in_its_place() {
+        // The separator came from the SOURCE index, but a dropped line never
+        // reached the body -- so a long first path opened the result with an
+        // empty path the model would read as data.
+        let long = "/x".repeat(3000);
+        let listing = format!("{}\nsrc/a.rs\nsrc/b.rs\n", long);
+        let shown = grep_result(&listing, GREP_DEFAULT_HEAD, "files_with_matches");
+        assert!(
+            shown.starts_with("src/a.rs\nsrc/b.rs"),
+            "the body opens with {:?}",
+            &shown[..20.min(shown.len())]
+        );
+        // Only the long one at the front: the body is notes alone, with no
+        // leading newline standing in for it.
+        let alone = grep_result(&format!("{}\n", long), GREP_DEFAULT_HEAD, "count");
+        assert!(alone.starts_with("..."), "{:?}", &alone[..20]);
+    }
+
+    #[test]
+    fn a_result_stopped_by_its_size_says_so_instead_of_offering_a_bigger_head() {
+        // `head_limit` is already at its own ceiling when this fires, so a
+        // model told to raise it gets a byte-identical answer and burns a turn.
+        let wide = ("q".repeat(2000) + "\n").repeat(300);
+        let capped = grep_result(&wide, GREP_MAX_HEAD, "content");
+        assert!(
+            capped.contains("byte limit"),
+            "{}",
+            &capped[capped.len() - 250..]
+        );
+        assert!(
+            !capped.contains("raise head_limit"),
+            "{}",
+            &capped[capped.len() - 250..]
+        );
+        // Raising it really does change nothing.
+        assert_eq!(capped, grep_result(&wide, 200_000, "content"));
+
+        // Nothing shown because everything was too long to print: raising the
+        // head limit is equally useless there.
+        let long = format!("{}\n", "/x".repeat(3000)).repeat(10);
+        let none = grep_result(&long, 5, "files_with_matches");
+        assert!(!none.contains("raise head_limit"), "{}", none);
+    }
+
+    #[test]
+    fn the_size_ceiling_holds_once_the_notes_are_on_the_end() {
+        // The slack covered the inline cut marker but not the notes block
+        // appended after the loop, so the result ran past its own ceiling.
+        let mut text = "w".repeat(2500) + "\n"; // forces the cut note
+        text.push_str(&("v".repeat(181) + "\n").repeat(1700));
+        text.push_str(&"u\n".repeat(200));
+        let capped = grep_result(&text, GREP_MAX_HEAD, "content");
+        assert!(
+            capped.len() <= GREP_MAX_BYTES,
+            "{} bytes against a {} ceiling",
+            capped.len(),
+            GREP_MAX_BYTES
+        );
+    }
+
+    #[test]
+    fn a_first_path_too_long_to_print_does_not_take_the_rest_with_it() {
+        // `rfind('\n')` inside the budget found nothing, so every short path
+        // behind the long one was thrown away too.
+        let listing = format!("{}\nsrc/a.rs\nsrc/b.rs\n", "z".repeat(6000));
+        let capped = capped_file_list(&listing);
+        assert!(capped.contains("src/a.rs"), "{}", capped);
+        assert!(capped.contains("src/b.rs"), "{}", capped);
+        assert!(capped.contains("1 path too long"), "{}", capped);
+        assert!(!capped.contains("zzzz"), "half the long path came back");
+
+        // Nothing but the long one: a note, not an empty answer.
+        let alone = capped_file_list(&format!("{}\n", "z".repeat(6000)));
+        assert!(alone.contains("1 results total"), "{}", alone);
+        assert!(!alone.contains("zzzz"));
+    }
+
+    #[test]
+    fn a_search_that_failed_is_an_error_not_an_empty_answer() {
+        // `rg` exits 1 for "searched, found nothing" and 2 for a real failure.
+        // Both came back through the result formatter, so a bad path reported
+        // "No matches found." -- an answer, when no search had happened.
+        let missing = execute_grep(&serde_json::json!({
+            "pattern": "needle",
+            "path": "/nonexistent-path-for-this-test-7f3a"
+        }));
+        assert!(
+            missing.starts_with("Error:"),
+            "a path that is not there reported: {}",
+            missing
+        );
+        assert!(!missing.contains("No matches found."), "{}", missing);
+
+        // And a search that really did run and find nothing still says so.
+        let dir = std::env::temp_dir().join(format!("rupi-nomatch-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        let empty = execute_grep(&serde_json::json!({
+            "pattern": "nothing-matches-this",
+            "path": dir.display().to_string()
+        }));
+        assert_eq!(empty, "No matches found.", "{}", empty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counts_come_back_whole() {
+        // `count` mode had no test at all, and shares every code path above.
+        assert_eq!(
+            grep_result("src/a.rs:3\nsrc/b.rs:11\n", GREP_DEFAULT_HEAD, "count"),
+            "src/a.rs:3\nsrc/b.rs:11"
+        );
+        assert_eq!(
+            grep_result("", GREP_DEFAULT_HEAD, "count"),
+            "No matches found."
+        );
+        // A head limit cuts it, and the advice is the one for counts.
+        let many = (1..=10)
+            .map(|n| format!("src/f{}.rs:{}\n", n, n))
+            .collect::<String>();
+        let cut = grep_result(&many, 3, "count");
+        assert!(
+            cut.starts_with("src/f1.rs:1\nsrc/f2.rs:2\nsrc/f3.rs:3"),
+            "{}",
+            cut
+        );
+        assert!(cut.contains("3 of 10 lines shown"), "{}", cut);
+        assert!(!cut.contains("files_with_matches"), "{}", cut);
+    }
+
+    #[test]
+    fn a_line_right_at_the_limit_is_not_cut() {
+        for (len, cut) in [(1999, false), (2000, false), (2001, true)] {
+            let line = format!("{}\n", "a".repeat(len));
+            let out = grep_result(&line, GREP_DEFAULT_HEAD, "content");
+            assert_eq!(out.contains("line cut at"), cut, "a line of {} bytes", len);
+        }
+        // Carriage returns on their own are data, not line endings.
+        assert_eq!(
+            grep_result("a\rb\rc\n", GREP_DEFAULT_HEAD, "content"),
+            "a\rb\rc"
+        );
     }
 
     #[test]
