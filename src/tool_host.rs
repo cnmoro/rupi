@@ -275,6 +275,15 @@ fn start(command: &str) -> Result<Running, String> {
         // Inherited, so a message from ssh or from the remote rupi reaches the
         // user instead of disappearing into a pipe nobody reads.
         .stderr(Stdio::inherit());
+    // The host is a process this agent started, exactly as a subagent is. Both
+    // facts travel the same way the bash tool sends them, because the host is
+    // usually another rupi and would otherwise act on this one's environment:
+    // it would hand out the instructions for starting agents, and with
+    // `RUPI_PRUNE_SESSIONS` inherited it would delete sessions on the machine it
+    // runs on, with no idea which one is live.
+    command_builder
+        .env(crate::tools::SUBAGENT_VAR, "1")
+        .env_remove(crate::retention::ENV_VAR);
     // Its own process group, so ending the host ends what it started.
     #[cfg(unix)]
     {

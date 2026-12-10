@@ -11,6 +11,25 @@ use rupi::rpc::handler::RpcHandler;
 use rupi::rpc::jsonl::serialize_json_line;
 use rupi::rpc::types::{RpcCommand, RpcResponse};
 
+/// Keep this binary's sessions out of the real store.
+///
+/// Every `AgentSession` writes a transcript. Without this the test suite wrote
+/// them into whatever store the machine actually uses, which is somebody's
+/// history: a test that ever deletes from that directory deletes real work.
+/// `set_sessions_dir` is backed by a `OnceLock`, so the first call wins and
+/// every test in this binary has to come through here.
+fn test_sessions_dir() -> std::path::PathBuf {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir =
+            std::env::temp_dir().join(format!("rupi-integration-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        rupi::sessions::set_sessions_dir(dir.clone());
+        dir
+    })
+    .clone()
+}
+
 /// Create a mock OpenAI-compatible server that returns a streaming response.
 async fn start_mock_server(
     response_chunks: Vec<String>,
@@ -171,6 +190,7 @@ async fn test_rpc_ping_through_mock_server() {
         reasoning: false,
     };
 
+    test_sessions_dir();
     let session = AgentSession::from_config(config);
     let handler = RpcHandler::new(session);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -206,6 +226,7 @@ async fn test_rpc_get_state_through_mock() {
         reasoning: false,
     };
 
+    test_sessions_dir();
     let session = AgentSession::from_config(config);
     let handler = RpcHandler::new(session);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -242,6 +263,7 @@ async fn test_full_rpc_command_flow() {
         reasoning: false,
     };
 
+    test_sessions_dir();
     let session = AgentSession::from_config(config);
     let handler = RpcHandler::new(session);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

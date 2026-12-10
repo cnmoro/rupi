@@ -21,7 +21,29 @@ pub fn sessions_dir() -> Option<PathBuf> {
     if let Some(dir) = SESSIONS_DIR_OVERRIDE.get() {
         return Some(dir.clone());
     }
-    dirs::home_dir().map(|h| h.join(".config").join(SESSIONS_DIR))
+    // Under `cargo test` the default is a scratch directory, not the one the
+    // machine really uses. A test that writes into the real store writes into
+    // somebody's history, and a test that deletes from it deletes real work --
+    // which is not a hypothetical: a test calling `retention::prune` with no
+    // override emptied a store of several thousand transcripts. Opting in per
+    // test binary left the guarantee resting on every future test remembering
+    // to opt in, so it is the default instead.
+    #[cfg(test)]
+    let dir = Some(tests::scratch_store());
+    #[cfg(not(test))]
+    let dir = dirs::home_dir().map(default_sessions_dir);
+    dir
+}
+
+/// Where sessions go when `--sessions-dir` says nothing.
+///
+/// Separate from `sessions_dir` so that the fallback stays testable: the
+/// override is a process-wide `OnceLock`, and a test binary that sets it -- as
+/// every one of them must, because a test that writes into the real store is a
+/// test writing into somebody's history -- can no longer reach this branch
+/// through `sessions_dir`.
+fn default_sessions_dir(home: PathBuf) -> PathBuf {
+    home.join(".config").join(SESSIONS_DIR)
 }
 
 /// Ensure the sessions directory exists.
@@ -29,6 +51,31 @@ pub fn ensure_sessions_dir() -> Result<PathBuf, String> {
     let dir = sessions_dir().ok_or_else(|| "Cannot determine home directory".to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create sessions dir: {}", e))?;
     Ok(dir)
+}
+
+/// Every `type` rupi writes at the head of a transcript record.
+///
+/// A new session opens with `session`. A transcript that `open_for_append`
+/// recreated mid-run opens with whatever came next, and the generation id is
+/// persisted before the assistant message is recorded, so `generation_id`
+/// belongs here too. Nothing else is a transcript of ours.
+pub const RECORD_TYPES: [&str; 4] = ["session", "message", "compaction", "generation_id"];
+
+/// Record that a transcript is in use right now.
+///
+/// Resuming a session reads the file and writes nothing, so a forty-day-old
+/// transcript keeps its forty-day-old timestamp through the whole first model
+/// round trip. Retention dates a session by that timestamp, so a prune running
+/// in another terminal during that window deleted a session that was live.
+/// Stamping it on resume makes the timestamp mean "last used", which is what
+/// retention is really asking about.
+///
+/// Best-effort. A read-only store is a reason to resume anyway, not to refuse.
+pub fn mark_in_use(path: &std::path::Path) {
+    let now = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_times(now);
+    }
 }
 
 /// A session file entry written to the JSONL log.
@@ -137,17 +184,41 @@ pub fn sanitize_session_id(id: &str) -> String {
         .collect();
     // `.` and `..` still reference directories after the character filter.
     let cleaned = cleaned.trim_matches('.').to_string();
-    if cleaned.is_empty() {
-        uuid::Uuid::new_v4().to_string()
-    } else {
-        cleaned
+    if !cleaned.is_empty() {
+        return cleaned;
     }
+    // Nothing usable survived -- `--session "..."`, `--session "/"`. A fresh
+    // random name made each run of the same command a different session, none
+    // of them resumable and none of them protected by `--prune-sessions
+    // --session`, which matches on the name the file has. A digest of what was
+    // typed is stable and does not collide with another spelling.
+    format!("session-{}", short_digest(id))
+}
+
+/// A short, stable, file-name-safe digest of `text`.
+fn short_digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    format!("{:x}", hasher.finalize())[..16].to_string()
+}
+
+/// Where session `id` is written, under `dir`.
+///
+/// The one place a caller-supplied id becomes a path. Two callers used to do
+/// this themselves and disagree: `find_session_path` joined the raw string while
+/// this one cleaned it first, so a lookup for `--session "my session"` never
+/// found the `my_session.jsonl` it had written. `resolve_session` read that miss
+/// as "start this session", and the header write opens with `truncate`, so
+/// resuming such a session deleted it.
+pub fn session_path_in(dir: &std::path::Path, id: &str) -> PathBuf {
+    dir.join(format!("{}.jsonl", sanitize_session_id(id)))
 }
 
 pub fn create_session_with_id(id: &str, model: &str) -> Result<PathBuf, String> {
     let dir = ensure_sessions_dir()?;
     let safe = sanitize_session_id(id);
-    write_session_header(&dir.join(format!("{}.jsonl", safe)), &safe, model)
+    write_session_header(&session_path_in(&dir, id), &safe, model)
 }
 
 /// Create a new session file. Returns the file path.
@@ -375,11 +446,27 @@ fn normalize_role(role: &str) -> &str {
 /// stream loses it whenever nobody was listening (crash, detached run), so it
 /// belongs in the transcript.
 pub fn append_generation_id(path: &PathBuf, generation_id: &str) -> Result<(), String> {
-    let entry = serde_json::json!({
-        "type": "generation_id",
-        "id": generation_id,
-        "timestamp": chrono::Utc::now().to_rfc3339(),
-    });
+    /// Written as a struct, not a `json!` map, so that `type` is the first key.
+    ///
+    /// `serde_json`'s map sorts its keys, which put `id` first and left this
+    /// record unrecognizable to anything reading only the head of a file. That
+    /// is not cosmetic: this is the first line of a transcript that
+    /// `open_for_append` recreated mid-run, and retention decides what a file is
+    /// from its opening field.
+    #[derive(serde::Serialize)]
+    struct GenerationId<'a> {
+        #[serde(rename = "type")]
+        entry_type: &'a str,
+        id: &'a str,
+        timestamp: String,
+    }
+    // Serialized straight from the struct. Going through `serde_json::Value`
+    // puts it in a map, and that map sorts its keys.
+    let entry = GenerationId {
+        entry_type: "generation_id",
+        id: generation_id,
+        timestamp: chrono::Utc::now().to_rfc3339(),
+    };
     let mut file = open_for_append(path)?;
     use std::io::Write;
     file.write_all(format!("{}\n", serialize_json_line(&entry).trim()).as_bytes())
@@ -801,9 +888,17 @@ pub fn list_sessions() -> Result<Vec<SessionInfo>, String> {
 }
 
 /// Find a session file by its ID.
+/// The transcript of session `id`, when it exists.
+///
+/// The id is cleaned first, exactly as `create_session_with_id` cleans it. The
+/// two used to disagree: this one joined the raw string, so `--session
+/// "my session"` looked for `my session.jsonl`, never found the `my_session.jsonl`
+/// it had written, and fell through to "start this session" -- which opens the
+/// file with `truncate`. Resuming such a session deleted it. The same mismatch
+/// also let `--session ../x` name a path outside the store.
 pub fn find_session_path(id: &str) -> Option<PathBuf> {
     let dir = sessions_dir()?;
-    let path = dir.join(format!("{}.jsonl", id));
+    let path = session_path_in(&dir, id);
     if path.exists() {
         Some(path)
     } else {
@@ -1414,10 +1509,112 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn every_record_a_transcript_can_open_with_names_its_type_first() {
+        // Retention decides what a file is from the opening field of its first
+        // line. `serde_json`'s map sorts keys, so a record built with the
+        // `json!` macro opened with whatever sorted first -- and a transcript
+        // that `open_for_append` recreated mid-run became unrecognizable, and
+        // so unprunable, forever.
+        let dir = scratch_store().join("first-key");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let gen = dir.join("gen.jsonl");
+        append_generation_id(&gen, "gen-1").unwrap();
+        let line = std::fs::read_to_string(&gen).unwrap();
+        assert!(
+            line.starts_with("{\"type\":\"generation_id\""),
+            "a generation id record opens with {:?}",
+            &line[..40.min(line.len())]
+        );
+        assert!(RECORD_TYPES.contains(&"generation_id"));
+
+        // And the same for a message, the other record a recreated transcript
+        // can open with.
+        let msg = dir.join("msg.jsonl");
+        append_message(&msg, &Message::new("user", "hello")).unwrap();
+        let line = std::fs::read_to_string(&msg).unwrap();
+        assert!(
+            line.starts_with("{\"type\":\"message\""),
+            "a message record opens with {:?}",
+            &line[..40.min(line.len())]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_id_with_nothing_usable_in_it_still_names_one_stable_session() {
+        // A fresh random name made each run of the same command a different
+        // session, none of them resumable.
+        for raw in ["...", "/", "   ", "???"] {
+            let once = sanitize_session_id(raw);
+            assert_eq!(once, sanitize_session_id(raw), "{:?} is not stable", raw);
+            assert!(!once.is_empty());
+            assert!(!once.contains('/'), "{:?} -> {:?}", raw, once);
+            // Cleaning an already-clean name changes nothing.
+            assert_eq!(sanitize_session_id(&once), once);
+        }
+        // Different spellings stay different sessions.
+        assert_ne!(sanitize_session_id("..."), sanitize_session_id("/"));
+    }
+
+    #[test]
+    fn a_session_name_that_needs_cleaning_never_leaves_the_store() {
+        // The raw join let `--session ../x` and `--session /etc/passwd` name a
+        // path outside the directory the flag chose.
+        let dir = std::path::Path::new("/base");
+        assert_eq!(
+            session_path_in(dir, "../outside"),
+            dir.join("_outside.jsonl")
+        );
+        assert_eq!(
+            session_path_in(dir, "/etc/passwd"),
+            dir.join("_etc_passwd.jsonl")
+        );
+        assert_eq!(session_path_in(dir, "a/b/c"), dir.join("a_b_c.jsonl"));
+        // Already clean ids are untouched, and cleaning twice changes nothing.
+        let id = "0001ae49-dbb4-4768-a38b-20de09b9de27";
+        assert_eq!(session_path_in(dir, id), dir.join(format!("{}.jsonl", id)));
+        assert_eq!(
+            sanitize_session_id(&sanitize_session_id("my session")),
+            sanitize_session_id("my session")
+        );
+    }
+
+    /// Keep this binary's sessions out of the real store.
+    ///
+    /// A test that writes into the store the machine actually uses is writing
+    /// into somebody's history, and a test that ever deletes from it deletes
+    /// real work. The override is a `OnceLock`, so the first call wins and
+    /// every test that touches the store has to come through here.
+    pub fn scratch_store() -> PathBuf {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir =
+                std::env::temp_dir().join(format!("rupi_sessions-lib-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            set_sessions_dir(dir.clone());
+            dir
+        })
+        .clone()
+    }
+
+    #[test]
     fn test_sessions_dir() {
-        let dir = sessions_dir();
-        assert!(dir.is_some());
-        assert!(dir.unwrap().to_string_lossy().contains("rupi_sessions"));
+        // The fallback, checked directly: this binary sets the override, so
+        // `sessions_dir` no longer reaches that branch.
+        assert_eq!(
+            default_sessions_dir(PathBuf::from("/home/someone")),
+            PathBuf::from("/home/someone/.config/rupi_sessions")
+        );
+        // And the override wins, which is what `--sessions-dir` relies on.
+        assert_eq!(sessions_dir(), Some(scratch_store()));
+        let home = dirs::home_dir().expect("this test needs a home directory");
+        assert!(
+            !scratch_store().starts_with(home.join(".config")),
+            "the test store is inside the real one"
+        );
     }
 
     #[test]

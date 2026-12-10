@@ -82,6 +82,72 @@ fn ensure_memory_file() -> String {
     }
 }
 
+/// Whether read-only tool calls may run at the same time.
+///
+/// Two conditions withdraw the permission, and both are about something other
+/// than the tools themselves.
+///
+/// An approval callback reads the terminal. Two prompts racing for one stdin
+/// means a human answers a question that is no longer on screen, which is the
+/// one failure an approval gate must never have.
+///
+/// A tool host runs every call through one child process over one pipe, and
+/// serializes them by contract. Issuing calls together would win nothing and
+/// would park several waiters on the host mutex.
+///
+/// The turn reads the approval callback once and asks this about that one read.
+/// Asking the session again would sample it twice, and a batch could be planned
+/// under one answer and run under another.
+fn batching_allowed(approval: Option<&ApprovalFn>) -> bool {
+    approval.is_none() && !crate::tool_host::is_remote()
+}
+
+/// Calls from one batch that may be waiting on a tool worker at the same time.
+///
+/// `tools::execute_tool_async` shares four workers across every session in the
+/// process, and a worker is held for the whole of a blocking call. One short of
+/// that leaves a worker for whoever else is in the process, and caps how much of
+/// the queue one response can occupy.
+const MAX_CALLS_IN_FLIGHT: usize = 3;
+
+/// Split one response's tool calls into the batches they run in.
+///
+/// A batch of more than one call holds only tools that read. The calls in it run
+/// at the same time, and their results are stored in the order the model asked
+/// for them, so the transcript is the one a serial run would have produced.
+///
+/// Every other call is its own batch of one. A run of read-only calls is broken
+/// wherever a writing call sits, which makes that call a barrier: everything
+/// before it has finished, and nothing after it has started.
+fn plan_tool_batches(
+    calls: &[crate::tools::ToolCall],
+    batching_allowed: bool,
+) -> Vec<std::ops::Range<usize>> {
+    /// Longest run of read-only calls issued as one batch.
+    ///
+    /// Every result in a batch is held in full until the batch finishes, where
+    /// a serial run stored and dropped each one before starting the next. Each
+    /// result is bounded on its own, so this only bounds the sum of a long run.
+    const MAX_CALLS_IN_BATCH: usize = 8;
+
+    let mut batches = Vec::new();
+    let mut start = 0;
+    while start < calls.len() {
+        let mut end = start + 1;
+        if batching_allowed && crate::tools::is_read_only(&calls[start].name) {
+            while end < calls.len()
+                && end - start < MAX_CALLS_IN_BATCH
+                && crate::tools::is_read_only(&calls[end].name)
+            {
+                end += 1;
+            }
+        }
+        batches.push(start..end);
+        start = end;
+    }
+    batches
+}
+
 /// Maximum characters to store for a tool result in the conversation.
 /// Larger results are truncated to reduce KV cache prefill work in subsequent turns.
 /// The full result is still sent to the event stream; only the stored message is capped.
@@ -756,6 +822,7 @@ impl AgentSession {
         memory_enabled: bool,
     ) -> Result<Self, String> {
         let messages = crate::sessions::load_session(&session_path)?;
+        crate::sessions::mark_in_use(&session_path);
         let context_window = config.context_window;
         let model = config.model.clone();
         let provider = Arc::new(OpenAIProvider::new(config));
@@ -1914,27 +1981,83 @@ recoverable. Re-run the command if you need it.]",
                 }));
                 let _ = event_tx.send(AgentEvent::turn_end());
 
-                // Execute each tool, emit events, and add results to history
-                for tc in &tool_calls {
-                    let _ = event_tx.send(AgentEvent::tool_execution_start(
-                        tc.name.clone(),
-                        tc.arguments.clone(),
-                    ));
+                // Execute the tools, emit events, and add results to history.
+                //
+                // A response that asks for four files asks four questions at once,
+                // and answering them one after another spends four waits on work
+                // that does not depend on itself. Calls that only read go out
+                // together; everything else keeps its own place in the line.
+                //
+                // The approval callback is read once, and the decision to batch
+                // comes from that same read. Sampling the two separately left a
+                // window in which a batch planned while batching was legal could
+                // run several approval prompts at once, which is the one thing
+                // the gate exists to prevent.
+                let planned_under = self.approval_fn.read().await.clone();
+                let batches =
+                    plan_tool_batches(&tool_calls, batching_allowed(planned_under.as_ref()));
+                for batch in batches {
+                    let group = &tool_calls[batch];
+                    for tc in group {
+                        let _ = event_tx.send(AgentEvent::tool_execution_start(
+                            tc.name.clone(),
+                            tc.arguments.clone(),
+                        ));
+                    }
 
+                    // Read again for every batch, so a gate switched on mid-turn
+                    // still applies to the calls that follow it. A batch planned
+                    // while batching was legal then runs one call at a time, which
+                    // keeps the promise the gate is for: never two approval
+                    // prompts racing for one stdin.
                     let approval = self.approval_fn.read().await.clone();
-                    let call = tc.clone();
-                    let context = self.tool_context.clone();
+                    let in_flight = if batching_allowed(approval.as_ref()) {
+                        MAX_CALLS_IN_FLIGHT
+                    } else {
+                        1
+                    };
+
                     // A running command reports its output to this turn's stream.
-                    // Set per call and cleared after, so a tool that runs outside a
-                    // turn sends nothing to a receiver nobody is reading.
+                    // Set per batch and cleared after, so a tool that runs outside a
+                    // turn sends nothing to a receiver nobody is reading. Every call
+                    // in a batch would store the same sender, so one write serves
+                    // the whole group.
                     {
-                        let mut updates = context
+                        let mut updates = self
+                            .tool_context
                             .updates
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         *updates = Some(event_tx.clone());
                     }
-                    let result = tools::execute_tool_async(call, context, approval).await;
+                    // `buffered` keeps the results in call order, so the
+                    // transcript a batch writes is the one a serial run would have
+                    // written. It also holds the number in flight below the
+                    // process's four tool workers, which awaiting the whole group
+                    // did not: a batch of twenty queued twenty waiters, so another
+                    // session's single `read` was admitted only after sixteen of
+                    // them finished, and a batch of four pointed at paths that
+                    // never answer took every worker the process had.
+                    //
+                    // The futures are built up front and own everything they
+                    // need. Building them lazily from a borrow of `group` leaves
+                    // the stream's lifetime in the type, and the prompt future
+                    // stops being one that `tokio::spawn` will take.
+                    let pending: Vec<_> = group
+                        .iter()
+                        .map(|tc| {
+                            tools::execute_tool_async(
+                                tc.clone(),
+                                self.tool_context.clone(),
+                                approval.clone(),
+                            )
+                        })
+                        .collect();
+                    let answered = futures_util::StreamExt::buffered(
+                        futures_util::stream::iter(pending),
+                        in_flight,
+                    );
+                    let results: Vec<String> = futures_util::StreamExt::collect(answered).await;
                     {
                         let mut updates = self
                             .tool_context
@@ -1944,17 +2067,19 @@ recoverable. Re-run the command if you need it.]",
                         *updates = None;
                     }
 
-                    let _ = event_tx.send(AgentEvent::tool_execution_end(
-                        tc.name.clone(),
-                        result.clone(),
-                    ));
-                    // Cap the stored tool result to keep KV cache prefill bounded.
-                    // The full result is still sent to the event stream above, and
-                    // spilled to disk; only the conversation-history copy is cut.
-                    let stored_result = self.store_tool_result(&tc.name, &result).await;
-                    let result_msg = Message::tool_result(&tc.id, &stored_result);
-                    self.record_message(epoch, result_msg).await;
-                    *self.tool_results_since_user.write().await += 1;
+                    for (tc, result) in group.iter().zip(results) {
+                        let _ = event_tx.send(AgentEvent::tool_execution_end(
+                            tc.name.clone(),
+                            result.clone(),
+                        ));
+                        // Cap the stored tool result to keep KV cache prefill bounded.
+                        // The full result is still sent to the event stream above, and
+                        // spilled to disk; only the conversation-history copy is cut.
+                        let stored_result = self.store_tool_result(&tc.name, &result).await;
+                        let result_msg = Message::tool_result(&tc.id, &stored_result);
+                        self.record_message(epoch, result_msg).await;
+                        *self.tool_results_since_user.write().await += 1;
+                    }
                 }
 
                 // Re-state the request when it has drifted far back. Appending at
@@ -2801,6 +2926,14 @@ Has the assistant's output satisfied this exact condition? Reply with only YES o
         self.approval_fn.read().await.is_some()
     }
 
+    /// Whether read-only tool calls would run at the same time right now.
+    ///
+    /// The same predicate the turn applies, asked of the session's current
+    /// state. See `batching_allowed`.
+    pub async fn may_batch_tools(&self) -> bool {
+        batching_allowed(self.approval_fn.read().await.as_ref())
+    }
+
     pub fn provider_model_info(&self) -> ModelInfo {
         self.provider.model_info()
     }
@@ -2870,6 +3003,114 @@ Has the assistant's output satisfied this exact condition? Reply with only YES o
                 stop_reason: None,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod batching_tests {
+    use super::*;
+    use crate::tools::ToolCall;
+
+    fn call(name: &str) -> ToolCall {
+        ToolCall {
+            id: format!("id-{}", name),
+            name: name.to_string(),
+            arguments: serde_json::json!({}),
+            raw_arguments: None,
+        }
+    }
+
+    fn calls(names: &[&str]) -> Vec<ToolCall> {
+        names.iter().map(|n| call(n)).collect()
+    }
+
+    fn shape(names: &[&str], allowed: bool) -> Vec<(usize, usize)> {
+        plan_tool_batches(&calls(names), allowed)
+            .into_iter()
+            .map(|range| (range.start, range.end))
+            .collect()
+    }
+
+    #[test]
+    fn a_run_of_reading_tools_goes_out_together() {
+        assert_eq!(shape(&["read", "read", "grep", "ls"], true), vec![(0, 4)]);
+    }
+
+    #[test]
+    fn a_writing_tool_runs_alone() {
+        assert_eq!(shape(&["bash"], true), vec![(0, 1)]);
+        assert_eq!(shape(&["write"], true), vec![(0, 1)]);
+        assert_eq!(shape(&["edit"], true), vec![(0, 1)]);
+        assert_eq!(shape(&["todo_write"], true), vec![(0, 1)]);
+        assert_eq!(shape(&["goal"], true), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn a_writing_tool_is_a_barrier_between_the_reads_around_it() {
+        // Everything before the edit has finished when it starts, and nothing
+        // after it has started. A read that follows an edit of the same file must
+        // see the edited file, which is the whole reason this is not one batch.
+        assert_eq!(
+            shape(&["read", "read", "edit", "read", "read"], true),
+            vec![(0, 2), (2, 3), (3, 5)]
+        );
+    }
+
+    #[test]
+    fn an_unknown_tool_runs_alone() {
+        // A name this build does not know could be anything. Treating it as a
+        // reader because it is not on the writing list would be the wrong default.
+        assert_eq!(
+            shape(&["read", "a_tool_from_a_later_build", "read"], true),
+            vec![(0, 1), (1, 2), (2, 3)]
+        );
+    }
+
+    #[test]
+    fn nothing_is_grouped_when_batching_is_withdrawn() {
+        assert_eq!(
+            shape(&["read", "read", "grep"], false),
+            vec![(0, 1), (1, 2), (2, 3)]
+        );
+    }
+
+    #[test]
+    fn a_long_run_of_reads_is_broken_into_batches() {
+        // Every result in a batch is held in full until the batch finishes. A
+        // serial run stored and dropped each one before starting the next, so
+        // without a cap a response asking for forty files held forty results.
+        let twenty = vec!["read"; 20];
+        let planned = shape(&twenty, true);
+        assert!(planned.len() > 1, "twenty reads went out as {:?}", planned);
+        for (start, end) in &planned {
+            assert!(end - start <= 8, "a batch of {} calls", end - start);
+        }
+        // Still one unbroken run: no call is lost or reordered.
+        assert_eq!(planned.first().unwrap().0, 0);
+        assert_eq!(planned.last().unwrap().1, 20);
+        for pair in planned.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+        }
+    }
+
+    #[test]
+    fn an_empty_response_plans_no_batches() {
+        assert!(plan_tool_batches(&[], true).is_empty());
+    }
+
+    #[test]
+    fn every_call_appears_exactly_once_and_in_order() {
+        // The batches are indices into the call list. A gap would drop a tool
+        // result and leave an unanswered tool call in the transcript, which every
+        // provider rejects.
+        let names = ["read", "bash", "grep", "ls", "edit", "find", "read"];
+        for allowed in [true, false] {
+            let covered: Vec<usize> = plan_tool_batches(&calls(&names), allowed)
+                .into_iter()
+                .flatten()
+                .collect();
+            assert_eq!(covered, (0..names.len()).collect::<Vec<_>>(), "{}", allowed);
+        }
     }
 }
 

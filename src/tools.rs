@@ -526,6 +526,24 @@ Re-issue it if you still need the check.",
     )
 }
 
+/// Tools that only observe: they read the filesystem and change nothing.
+///
+/// Running several of these at once changes the wait, and nothing else. The list
+/// is explicit rather than derived, because the cost of a wrong entry is not a
+/// slow turn but a corrupted one: two calls that both write would race, and the
+/// transcript would record an order that did not happen.
+///
+/// `bash` is absent even though most bash calls only look at things. The tool
+/// takes an arbitrary command, so the harness cannot tell `ls` from `rm`.
+/// `todo_write` and `goal` are absent because they own conversation state, and
+/// they run in microseconds anyway: there is nothing to win.
+const READ_ONLY_TOOLS: [&str; 5] = ["read", "grep", "find", "ls", "search_code"];
+
+/// Whether a tool call can run beside another one safely.
+pub fn is_read_only(name: &str) -> bool {
+    READ_ONLY_TOOLS.contains(&name)
+}
+
 /// Execute a tool call and return the result.
 pub fn execute_tool(tool_call: &ToolCall, ctx: &ToolContext) -> String {
     // A configured host runs everything except the tools that belong to the
@@ -1236,6 +1254,12 @@ async fn run_bash(args: &Value, control: BashControl) -> BashOutcome {
     // this process read while the runtime is already running.
     let (meter_var, meter_value) = crate::meter::child_env();
     process.env(meter_var, meter_value);
+    // Deleting sessions is a decision about this machine's history, and it is
+    // made on a command line, once. Inherited, it is made again by every process
+    // a run starts, each of which knows nothing about which session is live --
+    // so `RUPI_PRUNE_SESSIONS=0` exported in a shell had the first subagent
+    // delete the transcript of the run that started it.
+    process.env_remove(crate::retention::ENV_VAR);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1682,6 +1706,236 @@ const GREP_DEFAULT_HEAD: usize = 100;
 /// Upper bound on what a single search can return, whatever it asks for.
 const GREP_MAX_HEAD: usize = 2000;
 
+/// Longest single line the `grep` tool returns, in bytes.
+///
+/// `head_limit` counts lines, which bounds nothing when a line is a megabyte.
+const GREP_MAX_LINE_BYTES: usize = 2000;
+
+/// Most output kept from one search, in bytes.
+///
+/// The formatters cut this to a few kilobytes, but the bytes are held first.
+/// Comfortably more than any formatter keeps, and far less than a search of a
+/// tree of minified bundles prints.
+const MAX_SEARCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// Longest whole result the `grep` tool returns, in bytes.
+///
+/// `head_limit` goes to 2000, so a per-line bound alone still allows four
+/// megabytes, which is then copied to the event stream and written whole into
+/// the spill archive.
+const GREP_MAX_BYTES: usize = 256 * 1024;
+
+/// Longest a search subprocess may run before it is killed, in seconds.
+///
+/// `rg` and `fd` have no limit of their own, and they read whatever they are
+/// pointed at: a named pipe with no writer, a path under `/proc`, a file on a
+/// mount that has gone away. `Command::output` then never returns, and the
+/// worker thread it holds never comes back. There are four of those for the
+/// whole process, and they are not reclaimed, so the fourth wedged search stops
+/// every tool call in every session until the process is restarted.
+///
+/// Sixty seconds is far longer than any search of a working tree, and it turns
+/// "this process is finished" into "this one call came back empty".
+const SEARCH_TIMEOUT_SECS: u64 = 60;
+
+/// What came of running a search subprocess.
+enum Ran {
+    /// It finished on its own, and everything it printed was collected.
+    Finished(std::process::Output),
+    /// It did not finish, or its output could not be collected in full.
+    ///
+    /// `partial` is what was collected before giving up. A search of a slow
+    /// mount that passes the deadline has usually found something already, and
+    /// those matches are worth more to the model than a bare error.
+    Incomplete { note: String, partial: Vec<u8> },
+    /// It never started. The caller falls back to another program.
+    CouldNotStart(std::io::Error),
+}
+
+/// Run a command to completion, or give up on it at `limit` and say so.
+///
+/// `Command::output` with a deadline. The pipes are drained by their own
+/// threads, because a child that fills a pipe buffer blocks on the write and
+/// would never reach the exit this function is waiting for.
+///
+/// Nothing here is joined. The reader threads are detached, and so is the wait
+/// that reaps a killed child. Both of those can take as long as some other
+/// process decides: a grandchild that inherited the pipe keeps it open, and a
+/// process wedged in the kernel on a mount that stopped answering does not die
+/// of a signal, so `wait` on it never returns. Either one, joined, would hold a
+/// tool worker exactly as long as the call this deadline exists to bound. A
+/// leaked thread costs a thread. A tool worker never given back costs every
+/// session in the process.
+fn output_within(mut cmd: std::process::Command, limit: std::time::Duration) -> Ran {
+    /// How long the drained output is waited for once the child is done.
+    const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return Ran::CouldNotStart(e),
+    };
+
+    // Kept, not printed: the formatters below cut this down to a few kilobytes,
+    // but the bytes have to be held first, and a search of a tree of minified
+    // bundles prints gigabytes. Reading past what any caller can use only costs
+    // the memory of the process running the search.
+    //
+    // The pipe is drained to the end either way, since stopping would block the
+    // child on a full pipe buffer. Only the keeping stops.
+    fn drain(pipe: Option<impl std::io::Read>, keep: usize) -> Vec<u8> {
+        let mut kept = Vec::new();
+        let Some(mut pipe) = pipe else {
+            return kept;
+        };
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match std::io::Read::read(&mut pipe, &mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if kept.len() < keep {
+                        let room = keep - kept.len();
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+        }
+        kept
+    }
+
+    let (sender, pipes) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    let out_pipe = child.stdout.take();
+    let out_sender = sender.clone();
+    std::thread::spawn(move || {
+        let _ = out_sender.send((true, drain(out_pipe, MAX_SEARCH_BYTES)));
+    });
+    let err_pipe = child.stderr.take();
+    std::thread::spawn(move || {
+        let _ = sender.send((false, drain(err_pipe, MAX_SEARCH_BYTES)));
+    });
+
+    // Back off from a millisecond: a search of a small tree answers in one or
+    // two, and a fixed coarse poll would add more wait than the search took.
+    let deadline = std::time::Instant::now() + limit;
+    let mut nap = std::time::Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(nap);
+                nap = (nap * 2).min(std::time::Duration::from_millis(20));
+            }
+            // At the deadline, or the child can no longer be asked about. One
+            // last look first: it may have exited inside the final nap, and
+            // throwing away a result that did arrive would be a defect of its own.
+            _ => match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                _ => {
+                    let _ = child.kill();
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    break None;
+                }
+            },
+        }
+    };
+
+    // Both pipes are at end of file once the child is gone, so these arrive at
+    // once. The wait is bounded all the same: a reader that does not report is a
+    // reader holding a pipe some other process still owns.
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut reported = 0;
+    let drain_until = std::time::Instant::now() + DRAIN_GRACE;
+    while reported < 2 {
+        let left = drain_until.saturating_duration_since(std::time::Instant::now());
+        match pipes.recv_timeout(left) {
+            Ok((true, buf)) => {
+                stdout = buf;
+                reported += 1;
+            }
+            Ok((false, buf)) => {
+                stderr = buf;
+                reported += 1;
+            }
+            Err(_) => break,
+        }
+    }
+
+    match status {
+        // A clean exit whose output never arrived is not a clean result. Saying
+        // so beats reporting an empty stdout as an authoritative "no matches".
+        Some(status) if reported == 2 => Ran::Finished(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        }),
+        Some(_) => Ran::Incomplete {
+            note: "exited but did not release its output, so this result may be \
+incomplete. Something it started is still holding the pipe."
+                .to_string(),
+            partial: if stdout.is_empty() { stderr } else { stdout },
+        },
+        None => Ran::Incomplete {
+            note: format!(
+                "did not finish within {} seconds and was stopped, so this result \
+may be incomplete. The path may be a named pipe, a device, or a mount that is not \
+answering. Search a narrower path.",
+                limit.as_secs()
+            ),
+            // Its own output when there is any, and its diagnostic when there is
+            // not. `Finished` falls back to stderr the same way, and a search
+            // killed after explaining itself should not report only the generic
+            // note.
+            partial: if blank(&stdout) { stderr } else { stdout },
+        },
+    }
+}
+
+/// The deadline every search subprocess runs under.
+fn search_limit() -> std::time::Duration {
+    std::time::Duration::from_secs(SEARCH_TIMEOUT_SECS)
+}
+
+/// What an incomplete search reports to the model.
+///
+/// The output comes first, cut to the same size a finished run would have been
+/// cut to, and the warning follows it. A search that found twelve matches and
+/// then hit the deadline is more useful as twelve matches plus a warning than as
+/// a warning alone — but it must not be more BYTES than a finished run, which is
+/// what returning it raw made it: the deadline is a minute, and a minute of a
+/// pipe that streams matches is gigabytes, copied again for the event stream and
+/// written whole into the spill archive.
+/// Whether these bytes carry nothing a reader would use.
+fn blank(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| b.is_ascii_whitespace())
+}
+
+fn search_incomplete(
+    program: &str,
+    note: &str,
+    partial: &[u8],
+    cap: impl FnOnce(&str) -> String,
+) -> String {
+    let text = String::from_utf8_lossy(partial);
+    if text.trim().is_empty() {
+        return format!("Error: {} {}", program, note);
+    }
+    // `trim_end_matches('\n')`, not `trim_end()`: trailing whitespace is
+    // significant. A `\r` is part of a CRLF line a model may paste into `edit`,
+    // and a path can end in a space. `trim_end` took both -- and only when the
+    // result was short enough to carry no note, so the same search gave a
+    // pasteable string on one run and a broken one on another.
+    format!(
+        "{}\n[{} {}]",
+        cap(&text).trim_end_matches('\n'),
+        program,
+        note
+    )
+}
+
 fn execute_grep(args: &Value) -> String {
     let pattern = match get_arg(args, "pattern") {
         Some(p) => p,
@@ -1728,8 +1982,8 @@ fn execute_grep(args: &Value) -> String {
     cmd.arg(pattern);
     cmd.arg(search_path);
 
-    match cmd.output() {
-        Ok(output) => {
+    match output_within(cmd, search_limit()) {
+        Ran::Finished(output) => {
             let text = if !output.stdout.is_empty() {
                 String::from_utf8_lossy(&output.stdout).to_string()
             } else if !output.stderr.is_empty() {
@@ -1739,7 +1993,12 @@ fn execute_grep(args: &Value) -> String {
             };
             grep_result(&text, head, mode)
         }
-        Err(e) => {
+        // Falling back to `grep` here would point a second program at the same
+        // unanswering path and wait another minute for the same outcome.
+        Ran::Incomplete { note, partial } => {
+            search_incomplete("rg", &note, &partial, |text| grep_result(text, head, mode))
+        }
+        Ran::CouldNotStart(e) => {
             // Fall back to grep when ripgrep is absent.
             let mut cmd = std::process::Command::new("grep");
             match mode {
@@ -1765,12 +2024,19 @@ fn execute_grep(args: &Value) -> String {
             cmd.arg(pattern);
             cmd.arg(search_path);
 
-            match cmd.output() {
-                Ok(o) => {
+            match output_within(cmd, search_limit()) {
+                Ran::Finished(o) => {
                     let text = String::from_utf8_lossy(&o.stdout).to_string();
                     grep_result(&text, head, mode)
                 }
-                Err(e2) => format!("Error running grep: {} (rg also unavailable: {})", e2, e),
+                Ran::Incomplete { note, partial } => {
+                    search_incomplete("grep", &note, &partial, |text| {
+                        grep_result(text, head, mode)
+                    })
+                }
+                Ran::CouldNotStart(e2) => {
+                    format!("Error running grep: {} (rg also unavailable: {})", e2, e)
+                }
             }
         }
     }
@@ -1787,26 +2053,135 @@ fn grep_result(text: &str, head: usize, mode: &str) -> String {
     if trimmed.is_empty() {
         return "No matches found.".to_string();
     }
-    let total = trimmed.lines().count();
-    if total <= head {
-        return trimmed.to_string();
-    }
-    let kept: Vec<&str> = trimmed.lines().take(head).collect();
+    // `split('\n')`, not `lines()`: `lines()` eats the `\r` of a CRLF line, and
+    // `rg` emits it. A model that greps a Windows-authored file and pastes the
+    // match into `edit` then has a string that is not in the file.
+    let all: Vec<&str> = trimmed.split('\n').collect();
+    let total = all.len();
     let advice = if mode == "content" {
         " Narrow the pattern or the path, use output_mode \"files_with_matches\", or raise head_limit."
     } else {
         " Narrow the pattern or the path, or raise head_limit."
     };
-    format!(
-        "{}\n... [{} of {} lines shown.{}]",
-        kept.join("\n"),
-        head,
-        total,
-        advice
-    )
+    // Only `content` prints a line of file text. The other modes print a path or
+    // a count, and half a path is a path to somewhere else: too long for those
+    // means drop it, never cut it.
+    let cuttable = mode == "content";
+
+    // A line ceiling is not a size ceiling. `content` mode prints whole matching
+    // lines, and a minified bundle, a `.jsonl` dump or a log without newlines is
+    // one line of megabytes: a hundred of them is hundreds of megabytes, copied
+    // again for the event stream and written whole into the spill archive. Every
+    // kept line is bounded, and so is their sum.
+    let mut out = String::new();
+    let mut shown = 0;
+    let mut clipped = 0;
+    let mut dropped = 0;
+    let mut cut_short = false;
+    for (n, line) in all.iter().take(head).enumerate() {
+        let body = if line.len() <= GREP_MAX_LINE_BYTES {
+            Kept::Whole(line)
+        } else if cuttable {
+            Kept::Cut(&line[..floor_boundary(line, GREP_MAX_LINE_BYTES)])
+        } else {
+            // Half a path is a path to somewhere else: leave it out whole, and
+            // do not count it among the lines shown.
+            dropped += 1;
+            continue;
+        };
+        let (text, marker) = match body {
+            Kept::Whole(t) => (t, ""),
+            Kept::Cut(t) => (t, "..."),
+        };
+        // Measured before appending, so the ceiling is a ceiling. Checking at
+        // the top of the loop let the last line cross it.
+        let would_be = out.len() + usize::from(n > 0) + text.len() + marker.len() + 32;
+        if shown > 0 && would_be > GREP_MAX_BYTES {
+            cut_short = true;
+            break;
+        }
+        // `n > 0`, not `!out.is_empty()`: an empty first line is still a line,
+        // and the index is what says whether a separator belongs here.
+        if n > 0 {
+            out.push('\n');
+        }
+        out.push_str(text);
+        if !marker.is_empty() {
+            out.push_str(&format!("... [line cut at {} bytes]", GREP_MAX_LINE_BYTES));
+            clipped += 1;
+        }
+        shown += 1;
+    }
+
+    let mut notes = Vec::new();
+    // `shown`, not `shown + dropped`: a line left out is a line the reader does
+    // not have, whichever reason took it. The note below names the reason.
+    if shown < total || cut_short {
+        notes.push(format!("{} of {} lines shown.{}", shown, total, advice));
+    }
+    if clipped > 0 {
+        notes.push(format!(
+            "{} long line(s) cut at {} bytes.",
+            clipped, GREP_MAX_LINE_BYTES
+        ));
+    }
+    if dropped > 0 {
+        notes.push(format!(
+            "{} result(s) longer than {} bytes left out, because a cut path names somewhere else.",
+            dropped, GREP_MAX_LINE_BYTES
+        ));
+    }
+    if notes.is_empty() {
+        return out;
+    }
+    format!("{}\n... [{}]", out, notes.join(" "))
+}
+
+/// One line of a search result, as much of it as is being returned.
+enum Kept<'a> {
+    Whole(&'a str),
+    Cut(&'a str),
+}
+
+/// The largest index at or below `at` that does not split a character.
+///
+/// Slicing a `str` inside a character panics, which is the failure the old
+/// `String::truncate` here caused: one line of U+4E2D has no boundary at 2000.
+fn floor_boundary(text: &str, at: usize) -> usize {
+    let mut end = at.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 // ---- find ----
+/// Longest a file listing the `find` tool returns, in bytes.
+const FIND_MAX_BYTES: usize = 5000;
+
+/// Cut a file listing to what the `find` tool returns, and say what was left out.
+fn capped_file_list(text: &str) -> String {
+    if text.is_empty() {
+        return "No files found.".to_string();
+    }
+    if text.len() <= FIND_MAX_BYTES {
+        return text.to_string();
+    }
+    // On a line boundary: half a path is a path to somewhere else. A first line
+    // longer than the whole budget has no boundary to cut on, so it is dropped
+    // rather than returned in half.
+    let end = floor_boundary(text, FIND_MAX_BYTES);
+    let kept = match text[..end].rfind('\n') {
+        Some(i) => &text[..i + 1],
+        None => "",
+    };
+    format!(
+        "{}... [{} results total, truncated]",
+        kept,
+        text.lines().count()
+    )
+}
+
 fn execute_find(args: &Value) -> String {
     let pattern = match get_arg(args, "pattern") {
         Some(p) => p,
@@ -1818,45 +2193,22 @@ fn execute_find(args: &Value) -> String {
     let mut cmd = std::process::Command::new("fd");
     cmd.arg("--glob").arg(pattern).arg(search_path);
 
-    match cmd.output() {
-        Ok(output) => {
-            let mut result = String::new();
-            if !output.stdout.is_empty() {
-                result.push_str(&String::from_utf8_lossy(&output.stdout));
-            }
-            if result.is_empty() {
-                result = "No files found.".to_string();
-            }
-            if result.len() > 5000 {
-                result.truncate(5000);
-                result.push_str(&format!(
-                    "\n... [{} results total, truncated]",
-                    result.matches('\n').count()
-                ));
-            }
-            result
+    match output_within(cmd, search_limit()) {
+        Ran::Finished(output) => capped_file_list(&String::from_utf8_lossy(&output.stdout)),
+        Ran::Incomplete { note, partial } => {
+            search_incomplete("fd", &note, &partial, capped_file_list)
         }
-        Err(_) => {
+        Ran::CouldNotStart(_) => {
             // Fallback to find
             let mut cmd = std::process::Command::new("find");
             cmd.arg(search_path).arg("-name").arg(pattern);
 
-            match cmd.output() {
-                Ok(o) => {
-                    let mut r = String::new();
-                    if !o.stdout.is_empty() {
-                        r.push_str(&String::from_utf8_lossy(&o.stdout));
-                    }
-                    if r.is_empty() {
-                        r = "No files found.".to_string();
-                    }
-                    if r.len() > 5000 {
-                        r.truncate(5000);
-                        r.push_str("\n... [truncated]");
-                    }
-                    r
+            match output_within(cmd, search_limit()) {
+                Ran::Finished(o) => capped_file_list(&String::from_utf8_lossy(&o.stdout)),
+                Ran::Incomplete { note, partial } => {
+                    search_incomplete("find", &note, &partial, capped_file_list)
                 }
-                Err(e) => format!("Error running find: {}", e),
+                Ran::CouldNotStart(e) => format!("Error running find: {}", e),
             }
         }
     }
@@ -2898,6 +3250,354 @@ mod stateful_tool_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_search_that_never_finishes_is_killed_at_its_deadline() {
+        // The real deadline is a minute, which no test should wait for. The
+        // mechanism is the same at any limit: a child that will not exit is
+        // killed, and the caller is told so rather than waiting on it.
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        let started = std::time::Instant::now();
+        let ran = output_within(cmd, std::time::Duration::from_millis(300));
+        assert!(
+            matches!(ran, Ran::Incomplete { .. }),
+            "the child was not stopped"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the deadline did not fire: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_search_that_finishes_keeps_its_output() {
+        let mut cmd = std::process::Command::new("printf");
+        cmd.arg("one\ntwo\n");
+        match output_within(cmd, std::time::Duration::from_secs(30)) {
+            Ran::Finished(out) => {
+                assert!(out.status.success());
+                assert_eq!(String::from_utf8_lossy(&out.stdout), "one\ntwo\n");
+            }
+            _ => panic!("a command that exits must report its output"),
+        }
+    }
+
+    #[test]
+    fn output_larger_than_a_pipe_buffer_is_not_a_deadlock() {
+        // A child that fills the pipe blocks on the write and never exits. Only
+        // draining the pipes while waiting lets it finish.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg("yes rupi | head -c 2000000");
+        match output_within(cmd, std::time::Duration::from_secs(30)) {
+            Ran::Finished(out) => assert_eq!(out.stdout.len(), 2_000_000),
+            _ => panic!("a large result must still come back whole"),
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_grandchild_holding_the_pipe_does_not_hold_the_caller() {
+        // The child is killed at the deadline, but it left a background process
+        // that inherited the pipe, so the pipe never reaches end of file. Joining
+        // the reader would hold a tool worker for as long as that process lives,
+        // which is the failure the deadline exists to prevent.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg("sleep 120 & sleep 120");
+        let started = std::time::Instant::now();
+        let ran = output_within(cmd, std::time::Duration::from_millis(300));
+        assert!(matches!(ran, Ran::Incomplete { .. }));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "the caller waited for the grandchild: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn an_incomplete_search_is_cut_to_the_same_size_as_a_finished_one() {
+        // The finished paths go through `grep_result` and `capped_file_list`.
+        // Returning the partial raw made a search that was killed the ONE path
+        // with no limit at all: a minute of a pipe that streams matches is
+        // gigabytes, copied again for the event stream and written whole into
+        // the spill archive.
+        let flood = "match here\n".repeat(200_000).into_bytes();
+        assert!(flood.len() > 2_000_000);
+
+        let grepped = search_incomplete("rg", "was stopped", &flood, |text| {
+            grep_result(text, GREP_DEFAULT_HEAD, "content")
+        });
+        assert!(
+            grepped.len() < 20_000,
+            "a stopped grep returned {} bytes",
+            grepped.len()
+        );
+        assert!(grepped.contains("[rg was stopped]"), "{}", &grepped[..200]);
+
+        // Long lines, not many lines. `head_limit` counts lines, so a hundred
+        // megabyte-long matches passed a line cap untouched: a minified bundle,
+        // a `.jsonl` dump or a log without newlines is one line of megabytes.
+        let wide = format!("{}\n{}\n", "a".repeat(3_000_000), "b".repeat(3_000_000)).into_bytes();
+        let capped = search_incomplete("rg", "was stopped", &wide, |text| {
+            grep_result(text, GREP_DEFAULT_HEAD, "content")
+        });
+        assert!(
+            capped.len() < 20_000,
+            "two long matches returned {} bytes",
+            capped.len()
+        );
+        assert!(capped.contains("long line(s) cut"), "{}", &capped[..300]);
+
+        let listed = search_incomplete("fd", "was stopped", &flood, capped_file_list);
+        assert!(
+            listed.len() < FIND_MAX_BYTES * 2,
+            "a stopped fd returned {} bytes",
+            listed.len()
+        );
+        assert!(listed.contains("[fd was stopped]"));
+    }
+
+    #[test]
+    fn an_incomplete_search_with_nothing_to_show_reports_the_error_alone() {
+        let rendered = search_incomplete("rg", "was stopped", b"", |text| text.to_string());
+        assert_eq!(rendered, "Error: rg was stopped");
+        let blank = search_incomplete("rg", "was stopped", b"   \n\n", |text| text.to_string());
+        assert_eq!(blank, "Error: rg was stopped");
+    }
+
+    #[test]
+    fn a_file_listing_is_cut_on_a_line_boundary() {
+        let listing = (0..2000)
+            .map(|n| format!("src/some/path/file{}.rs\n", n))
+            .collect::<String>();
+        let capped = capped_file_list(&listing);
+        assert!(capped.len() < listing.len());
+        for line in capped.lines().filter(|l| !l.starts_with("...")) {
+            assert!(line.ends_with(".rs"), "half a path survived: {:?}", line);
+        }
+        assert_eq!(capped_file_list(""), "No files found.");
+    }
+
+    #[test]
+    fn a_long_line_of_wide_characters_is_cut_without_panicking() {
+        // Slicing a `str` inside a character panics. 2000 is not a boundary in
+        // a line of U+4E2D, which is three bytes each -- the exact failure the
+        // old `String::truncate` here caused.
+        let wide = format!("{}\n", "\u{4e2d}".repeat(100_000));
+        let capped = grep_result(&wide, GREP_DEFAULT_HEAD, "content");
+        assert!(capped.contains("line cut at"));
+        assert!(capped.len() < 10_000);
+
+        let paths = format!("{}\n", "\u{4e2d}".repeat(FIND_MAX_BYTES));
+        assert!(capped_file_list(&paths).starts_with("..."));
+
+        // And a cut that lands mid-character in the middle of a kept line.
+        let mixed = format!("{}{}\n", "a".repeat(1999), "\u{4e2d}".repeat(1000));
+        assert!(grep_result(&mixed, GREP_DEFAULT_HEAD, "content").contains("line cut at"));
+    }
+
+    #[test]
+    fn a_path_too_long_to_print_is_left_out_rather_than_cut() {
+        // `content` prints a line of file text, which is useful in half. The
+        // other modes print a path or a count, and half a path names somewhere
+        // else -- the same reason `capped_file_list` drops instead of cutting.
+        let long = format!("{}\n", "/x".repeat(3000));
+        let listed = grep_result(&long, GREP_DEFAULT_HEAD, "files_with_matches");
+        assert!(!listed.contains("line cut at"), "{}", &listed[..200]);
+        assert!(listed.contains("left out"), "{}", listed);
+        assert!(!listed.contains("/x/x/x"), "a cut path was returned");
+        // The advice stays right for the mode it is given.
+        assert!(!listed.contains("use output_mode \"files_with_matches\""));
+
+        // A short path in the same mode is returned whole.
+        assert_eq!(
+            grep_result(
+                "src/a.rs\nsrc/b.rs\n",
+                GREP_DEFAULT_HEAD,
+                "files_with_matches"
+            ),
+            "src/a.rs\nsrc/b.rs"
+        );
+    }
+
+    #[test]
+    fn a_carriage_return_survives_an_incomplete_search_too() {
+        // `trim_end` on the deadline path took back exactly what `split('\n')`
+        // was changed to keep -- and only when the result was short enough to
+        // carry no note, so the same search gave a pasteable string on one run
+        // and a broken one on another.
+        let crlf = b"a.rs:1:hi\r\nb.rs:2:yo\r\n";
+        let rendered = search_incomplete("rg", "was stopped", crlf, |text| {
+            grep_result(text, GREP_DEFAULT_HEAD, "content")
+        });
+        assert!(
+            rendered.starts_with("a.rs:1:hi\r\nb.rs:2:yo\r\n[rg was stopped]"),
+            "{:?}",
+            rendered
+        );
+        // A path ending in a space keeps it, for the same reason.
+        let spaced = b"/tmp/a file \n";
+        let listed = search_incomplete("fd", "was stopped", spaced, capped_file_list);
+        assert!(listed.starts_with("/tmp/a file \n[fd"), "{:?}", listed);
+    }
+
+    #[test]
+    fn a_result_left_out_is_not_counted_among_those_shown() {
+        // `shown` counted a line that was never printed, so the note claimed
+        // five paths and the body held none.
+        let long = format!("{}\n", "/x".repeat(3000)).repeat(10);
+        let listed = grep_result(&long, 5, "files_with_matches");
+        assert!(listed.contains("0 of 10 lines shown"), "{}", listed);
+        assert!(listed.contains("5 result(s) longer than"), "{}", listed);
+
+        // And a mix: short paths are shown and counted, long ones are not.
+        let mixed = format!("src/a.rs\n{}\nsrc/b.rs\n", "/x".repeat(3000));
+        let some = grep_result(&mixed, GREP_DEFAULT_HEAD, "files_with_matches");
+        assert!(some.starts_with("src/a.rs\nsrc/b.rs"), "{}", some);
+        assert!(some.contains("2 of 3 lines shown"), "{}", some);
+        assert!(some.contains("1 result(s) longer than"), "{}", some);
+    }
+
+    #[test]
+    fn the_whole_result_ceiling_is_a_ceiling() {
+        // Checked at the top of the loop, the last line crossed it.
+        let line = "y".repeat(1500) + "\n";
+        let capped = grep_result(&line.repeat(3000), GREP_MAX_HEAD, "content");
+        assert!(
+            capped.len() <= GREP_MAX_BYTES,
+            "{} bytes against a {} ceiling",
+            capped.len(),
+            GREP_MAX_BYTES
+        );
+        // One line longer than the whole ceiling is still returned, cut.
+        let giant = format!("{}\n", "z".repeat(GREP_MAX_BYTES * 2));
+        let one = grep_result(&giant, GREP_DEFAULT_HEAD, "content");
+        assert!(one.contains("line cut at"), "{}", &one[one.len() - 100..]);
+        assert!(one.len() < GREP_MAX_LINE_BYTES * 2);
+    }
+
+    #[test]
+    fn an_empty_first_line_is_still_a_line() {
+        // The separator was decided by `out.is_empty()`, so an empty first line
+        // contributed nothing and the next was appended without a newline.
+        assert_eq!(
+            grep_result("\nfoo\n", GREP_DEFAULT_HEAD, "content"),
+            "\nfoo"
+        );
+        assert_eq!(
+            grep_result("\n\nfoo\n", GREP_DEFAULT_HEAD, "content"),
+            "\n\nfoo"
+        );
+        assert_eq!(
+            grep_result("a\n\nb\n", GREP_DEFAULT_HEAD, "content"),
+            "a\n\nb"
+        );
+    }
+
+    #[test]
+    fn a_carriage_return_survives_the_trip() {
+        // `lines()` eats the `\r` of a CRLF line, and `rg` emits it. A model
+        // that greps a Windows-authored file and pastes the match into `edit`
+        // then has a string that is not in the file.
+        let crlf = "a.rs:1:hi\r\nb.rs:2:yo\r\n";
+        assert_eq!(
+            grep_result(crlf, GREP_DEFAULT_HEAD, "content"),
+            "a.rs:1:hi\r\nb.rs:2:yo\r"
+        );
+    }
+
+    #[test]
+    fn a_whole_grep_result_is_bounded_however_high_head_goes() {
+        // A per-line bound alone still allowed `head_limit` 2000 times 2000
+        // bytes, copied again for the event stream and into the spill archive.
+        let many = "x".repeat(1500) + "\n";
+        let flood = many.repeat(3000);
+        let capped = grep_result(&flood, GREP_MAX_HEAD, "content");
+        assert!(
+            capped.len() < GREP_MAX_BYTES * 2,
+            "{} bytes at the highest head limit",
+            capped.len()
+        );
+        assert!(
+            capped.contains("of 3000 lines shown"),
+            "{}",
+            &capped[capped.len() - 200..]
+        );
+    }
+
+    #[test]
+    fn a_single_path_longer_than_the_budget_is_dropped_not_halved() {
+        // No newline inside the budget means no boundary to cut on. Returning
+        // the prefix handed back half a path, which names somewhere else.
+        let giant = format!("{}\n", "/x".repeat(FIND_MAX_BYTES));
+        let capped = capped_file_list(&giant);
+        assert!(capped.starts_with("..."), "{}", &capped[..80]);
+        assert!(capped.contains("1 results total"));
+        assert!(capped.len() < FIND_MAX_BYTES);
+    }
+
+    #[test]
+    fn a_grep_line_longer_than_the_budget_is_cut_and_said_to_be_cut() {
+        let wide = format!("{}\n", "z".repeat(100_000));
+        let capped = grep_result(&wide, GREP_DEFAULT_HEAD, "content");
+        assert!(capped.len() < 10_000, "{} bytes", capped.len());
+        assert!(capped.contains("line cut at"));
+        // A short result is still returned whole, with no note bolted on.
+        assert_eq!(grep_result("a\nb\n", GREP_DEFAULT_HEAD, "content"), "a\nb");
+        assert_eq!(
+            grep_result("", GREP_DEFAULT_HEAD, "content"),
+            "No matches found."
+        );
+    }
+
+    #[test]
+    fn output_past_the_cap_is_still_drained_so_the_child_can_finish() {
+        // The cap is on what is KEPT, never on what is read. A pipe nobody
+        // empties fills, and the child blocks writing into it -- so a search
+        // printing more than the cap would hang until its deadline and come
+        // back as a failure, holding a worker for the whole minute.
+        //
+        // Forty megabytes against an eight megabyte cap.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("yes 0123456789012345678901234567890123456789 | head -c 41943040");
+        let started = std::time::Instant::now();
+        let ran = output_within(cmd, std::time::Duration::from_secs(30));
+        let elapsed = started.elapsed();
+
+        match ran {
+            Ran::Finished(output) => {
+                assert!(output.status.success(), "{:?}", output.status);
+                assert_eq!(
+                    output.stdout.len(),
+                    MAX_SEARCH_BYTES,
+                    "kept {} bytes against a {} cap",
+                    output.stdout.len(),
+                    MAX_SEARCH_BYTES
+                );
+            }
+            Ran::Incomplete { note, .. } => {
+                panic!("a child that printed 40 MB did not finish: {}", note)
+            }
+            Ran::CouldNotStart(e) => panic!("sh did not start: {}", e),
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(25),
+            "draining 40 MB took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_is_reported_as_such() {
+        let cmd = std::process::Command::new("rupi-no-such-program-exists");
+        assert!(matches!(
+            output_within(cmd, std::time::Duration::from_secs(5)),
+            Ran::CouldNotStart(_)
+        ));
+    }
+
     use super::*;
     use std::fs;
 

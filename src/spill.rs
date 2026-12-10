@@ -32,6 +32,11 @@ pub struct SpillRef {
     pub reused: bool,
 }
 
+/// Names tried for one artifact before giving up.
+///
+/// The first has no suffix; the rest end `-1` through `-15`.
+const MAX_ATTEMPTS: u32 = 16;
+
 /// Characters of the content digest used in an artifact name.
 ///
 /// 24 hex characters is 96 bits. A collision inside one session is not credible,
@@ -45,6 +50,18 @@ fn digest(content: &str) -> String {
     hasher.update(content.as_bytes());
     let full = format!("{:x}", hasher.finalize());
     full[..DIGEST_CHARS].to_string()
+}
+
+/// The directory one session's artifacts live in, under the spill root.
+///
+/// Exported because retention has to find the same directory from the other end:
+/// it starts from a transcript file name and must land on the archive that
+/// belongs to it. Deriving the name twice, in two modules, let the two drift —
+/// `sessions::sanitize_session_id` keeps a dot and allows 128 characters, this
+/// one does neither — and an archive whose name did not match its transcript was
+/// deleted while that session was still running.
+pub fn archive_name(session_id: &str) -> String {
+    sanitize(session_id)
 }
 
 /// Reduce an identifier to characters that are safe in a path segment.
@@ -68,6 +85,63 @@ fn sanitize(name: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// Whether `name` is an artifact this module wrote.
+///
+/// `<tool>-<digest>.txt`, optionally `-<attempt>`, where the digest is
+/// `DIGEST_CHARS` hex characters. Retention needs it: an archive directory is
+/// deleted whole, and the only thing distinguishing rupi's archive from a
+/// directory a misaimed `--sessions-dir` happens to point at is what is in it.
+pub fn is_artifact(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".txt") else {
+        return false;
+    };
+    let parts: Vec<&str> = stem.split('-').collect();
+    // Lowercase only: `digest` formats with `{:x}`. Accepting `A-F` widened the
+    // one guard between a misaimed `--sessions-dir` and `remove_dir_all` on
+    // somebody's folder of `<uppercase hash>.txt` files.
+    let is_digest = |p: &str| {
+        p.len() == DIGEST_CHARS
+            && p.chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    };
+    // The attempt suffix the write loop below can produce, and only that.
+    //
+    // Spelled exactly as the write loop spells it: `1` through `15`, with no
+    // leading zero and no sign. `u32::from_str` accepts `+1`, and `01` parses
+    // to 1, so `parse` alone let a stranger's `thumb-<digest>-01.txt` read as
+    // ours -- and an archive is deleted whole.
+    let is_attempt = |p: &str| {
+        !p.is_empty()
+            && p.len() <= 2
+            && !p.starts_with('0')
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u32>()
+                .is_ok_and(|n| (1..MAX_ATTEMPTS).contains(&n))
+    };
+    // `<tool>-<digest>` or `<tool>-<digest>-<attempt>`. The tool name may hold
+    // dashes of its own, so only the tail is fixed.
+    let digest_at = match parts.last() {
+        Some(last) if is_digest(last) => parts.len() - 1,
+        Some(last) if is_attempt(last) => {
+            if parts.len() < 2 {
+                return false;
+            }
+            parts.len() - 2
+        }
+        _ => return false,
+    };
+    // At least one segment in front of the digest, and no more than that:
+    // without it a content-addressed cache of `<hash>.txt` files reads as an
+    // archive, and an archive is deleted whole. Requiring those segments to be
+    // non-empty as well disowned the archives of a tool named `-`, which
+    // `sanitize` passes through, and one unrecognized file keeps an archive
+    // forever.
+    // The prefix joined back with its dashes, so a tool named `-` keeps its
+    // archive: `concat` dropped the separators and made that prefix look empty,
+    // and one unrecognized file keeps an archive forever.
+    digest_at >= 1 && !parts[..digest_at].join("-").is_empty() && is_digest(parts[digest_at])
 }
 
 /// Persist the full text of one tool result.
@@ -94,7 +168,7 @@ pub fn save_text_in(
     content: &str,
 ) -> Option<SpillRef> {
     let spill_root = base.join("spill");
-    let dir = spill_root.join(sanitize(session_id));
+    let dir = spill_root.join(archive_name(session_id));
     if std::fs::create_dir_all(&dir).is_err() {
         return None;
     }
@@ -106,7 +180,7 @@ pub fn save_text_in(
     let digest = digest(content);
     let bytes = content.len();
 
-    for attempt in 0..16u32 {
+    for attempt in 0..MAX_ATTEMPTS {
         let path = if attempt == 0 {
             dir.join(format!("{}-{}.txt", sanitize(tool_name), digest))
         } else {
@@ -252,6 +326,99 @@ or grep it to search the full output.]",
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_names_this_module_writes_are_archive_files() {
+        // Retention deletes an archive directory WHOLE, and this is the only
+        // thing between a misaimed `--sessions-dir` and a stranger's folder.
+        for ours in [
+            "read-0123456789abcdef01234567.txt",
+            "search_code-0123456789abcdef01234567.txt",
+            "read-0123456789abcdef01234567-3.txt",
+            "my-tool-0123456789abcdef01234567-15.txt",
+            // A tool named `-`: `sanitize` passes it through, and one file this
+            // module disowns keeps the whole archive forever.
+            "--0123456789abcdef01234567.txt",
+            "session-0123456789abcdef01234567.txt",
+        ] {
+            assert!(is_artifact(ours), "{} is one of ours", ours);
+        }
+        for theirs in [
+            // A content-addressed cache: a digest with no tool in front of it.
+            "abcdef0123456789abcdef01.txt",
+            "123456789012345678901234.txt",
+            "deadbeefdeadbeefdeadbeef-7.txt",
+            // Nothing at all in front of the digest.
+            "-0123456789abcdef01234567.txt",
+            // Uppercase: `digest` formats with `{:x}`.
+            "chunk-ABCDEF0123456789ABCDEF01.txt",
+            // An attempt number the write loop never reaches.
+            "page-0123456789abcdef01234567-2024.txt",
+            "page-0123456789abcdef01234567-0.txt",
+            "thumb-0123456789abcdef01234567-01.txt",
+            "thumb-0123456789abcdef01234567-+1.txt",
+            "thumb-0123456789abcdef01234567-16.txt",
+            // Right shape, wrong length.
+            "read-0123456789abcdef0123456.txt",
+            "read-0123456789abcdef012345678.txt",
+            // Not hex, not .txt, no digest at all.
+            "read-0123456789abcdefg1234567.txt",
+            "read-0123456789abcdef01234567.md",
+            "notes-2024.txt",
+            "thesis.tex",
+            "README",
+        ] {
+            assert!(!is_artifact(theirs), "{} is not ours", theirs);
+        }
+    }
+
+    #[test]
+    fn every_name_save_text_in_can_write_is_recognized() {
+        // The write loop and the sanitizer, not a hand-written list.
+        let dir = std::env::temp_dir().join(format!("rupi-artifact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut seen_an_attempt = false;
+        for tool in [
+            "read",
+            "search_code",
+            "a tool/with punctuation",
+            "",
+            "-",
+            &"z".repeat(90),
+        ] {
+            // The same content every round, with the name it wants already
+            // taken by something else: that is what drives the `-1` .. `-15`
+            // branch. Writing new content each round gave a new digest, so the
+            // loop always landed on attempt 0 and the suffix was never written.
+            let body = format!("one body for {}", tool);
+            for _ in 0..4 {
+                let spilled = save_text_in(&dir, "sess", tool, &body).expect("spill failed");
+                let name = spilled
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    is_artifact(&name),
+                    "{:?} wrote {} and disowned it",
+                    tool,
+                    name
+                );
+                if name.trim_end_matches(".txt").ends_with("-1") {
+                    seen_an_attempt = true;
+                }
+                // Take the name, so the next round has to climb.
+                std::fs::write(&spilled.path, "something else entirely").unwrap();
+            }
+        }
+        assert!(
+            seen_an_attempt,
+            "the attempt suffix was never written, so it was never tested"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {

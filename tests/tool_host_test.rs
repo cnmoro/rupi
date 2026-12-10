@@ -7,6 +7,24 @@ use std::sync::Arc;
 
 use rupi::tools::{execute_tool_async, ToolCall, ToolContext};
 
+/// Keep this binary's sessions out of the real store.
+///
+/// Every `AgentSession` writes a transcript. Without this the test suite wrote
+/// them into whatever store the machine actually uses, which is somebody's
+/// history: a test that ever deletes from that directory deletes real work.
+/// `set_sessions_dir` is backed by a `OnceLock`, so the first call wins and
+/// every test in this binary has to come through here.
+fn test_sessions_dir() -> std::path::PathBuf {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("rupi-tool-host-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        rupi::sessions::set_sessions_dir(dir.clone());
+        dir
+    })
+    .clone()
+}
+
 fn call(name: &str, arguments: serde_json::Value) -> ToolCall {
     ToolCall {
         id: format!("call_{}", name),
@@ -399,4 +417,44 @@ async fn ending_the_host_ends_what_it_started() {
         alive
     );
     rupi::tool_host::set_tool_command(None);
+}
+
+#[tokio::test]
+async fn a_remote_host_puts_the_tool_calls_back_in_single_file() {
+    // A host runs every call through one child process over one pipe, and
+    // serializes them by contract. Issuing read-only calls together would win
+    // nothing and would park several waiters on the host mutex.
+    let _turn = turn().lock().await;
+    let dir = std::env::temp_dir().join(format!("rupi-host-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    test_sessions_dir();
+    let session = rupi::agent::session::AgentSession::new(
+        Arc::new(rupi::provider::openai::OpenAIProvider::new(
+            rupi::provider::openai::OpenAIConfig {
+                base_url: "http://127.0.0.1:1".to_string(),
+                api_key: "unused".to_string(),
+                model: "mock".to_string(),
+                context_window: 200_000,
+                reasoning: false,
+                timeout_secs: 1,
+            },
+        )) as Arc<dyn rupi::provider::ChatProvider>,
+        "mock".to_string(),
+        200_000,
+        dir.to_string_lossy().to_string(),
+        Vec::new(),
+        Vec::new(),
+    );
+
+    rupi::tool_host::set_tool_command(None);
+    assert!(session.may_batch_tools().await);
+
+    use_daemon();
+    assert!(!session.may_batch_tools().await);
+
+    rupi::tool_host::set_tool_command(None);
+    assert!(session.may_batch_tools().await);
+    let _ = std::fs::remove_dir_all(&dir);
 }

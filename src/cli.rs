@@ -59,6 +59,23 @@ pub struct Cli {
     #[arg(long, env = "RUPI_SESSIONS_DIR")]
     pub sessions_dir: Option<String>,
 
+    /// Delete sessions older than this many days, then carry on.
+    ///
+    /// Off by default: rupi keeps every transcript, and the tool output spilled
+    /// beside it, for as long as the disk lasts. That is the right default for a
+    /// record of work, but the store only grows and the spilled output holds
+    /// whatever the commands printed, credentials included.
+    ///
+    /// The session named by --session is never deleted. 0 means "keep only that
+    /// one".
+    #[arg(
+        long,
+        env = "RUPI_PRUNE_SESSIONS",
+        value_name = "DAYS",
+        value_parser = parse_days,
+    )]
+    pub prune_sessions: Option<PruneAfter>,
+
     /// Ceiling for the bash tool's per-command timeout, in seconds
     #[arg(long, env = "RUPI_BASH_TIMEOUT_MAX", default_value_t = 120)]
     pub bash_timeout_max: u64,
@@ -128,6 +145,26 @@ pub struct Cli {
     /// Opencode provider variant: "go" (default) or "zen"
     #[arg(long, default_value = "go")]
     pub opencode_provider: String,
+}
+
+/// A number of days for `--prune-sessions`, which an empty value turns off.
+///
+/// `FOO=` is how a shell neutralizes an exported variable, and clap reads an
+/// empty environment value as a value that is present. A plain `Option<u64>`
+/// therefore made `RUPI_PRUNE_SESSIONS=` refuse the whole command line, so rupi
+/// exited without doing any work -- for the one variable the documentation tells
+/// people to export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PruneAfter(pub Option<u64>);
+
+fn parse_days(raw: &str) -> Result<PruneAfter, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(PruneAfter(None));
+    }
+    raw.parse::<u64>()
+        .map(|days| PruneAfter(Some(days)))
+        .map_err(|_| format!("expected a number of days; got {:?}", raw))
 }
 
 /// Read an on/off switch the way a person writes one.
@@ -238,6 +275,38 @@ mod tests {
             assert_eq!(parse_switch(off), Ok(false), "{:?}", off);
         }
         assert!(parse_switch("maybe").is_err());
+    }
+
+    #[test]
+    fn pruning_is_off_unless_a_number_of_days_is_given() {
+        assert_eq!(Cli::parse_from(["rupi"]).prune_sessions, None);
+        assert_eq!(
+            Cli::parse_from(["rupi", "--prune-sessions", "30"]).prune_sessions,
+            Some(PruneAfter(Some(30)))
+        );
+        // Zero is a real answer, not an absent one: keep only the named session
+        // and whatever was written in the last few minutes.
+        assert_eq!(
+            Cli::parse_from(["rupi", "--prune-sessions", "0"]).prune_sessions,
+            Some(PruneAfter(Some(0)))
+        );
+    }
+
+    #[test]
+    fn an_empty_value_turns_pruning_off_instead_of_refusing_to_start() {
+        // `FOO=` is how a shell neutralizes an exported variable. clap reads it
+        // as a value that is present, so this used to refuse the whole command
+        // line and rupi exited without doing any work.
+        assert_eq!(parse_days(""), Ok(PruneAfter(None)));
+        assert_eq!(parse_days("   "), Ok(PruneAfter(None)));
+        // The end-to-end case -- clap reading an empty environment value as a
+        // value that is present -- is in `tests/prune_env_test.rs`, which is its
+        // own binary. Setting the variable here would reach every other test in
+        // this one, and a bad value makes `Cli::parse_from` exit the process.
+        assert_eq!(parse_days("30"), Ok(PruneAfter(Some(30))));
+        assert_eq!(parse_days(" 7 "), Ok(PruneAfter(Some(7))));
+        assert!(parse_days("soon").is_err());
+        assert!(parse_days("-1").is_err());
     }
 
     #[test]

@@ -57,6 +57,46 @@ async fn main() {
     }
     tools::set_agent_limit(cli.max_agents);
 
+    // Housekeeping before anything else reads the store, so every mode below --
+    // a listing, a daemon, a run -- sees what the flag left behind. It sits above
+    // the config load on purpose: a machine with no `rupi.json`, and no API key,
+    // can still be told to clean up.
+    if let Some(days) = cli.prune_sessions.and_then(|after| after.0) {
+        use rupi::retention::Outcome;
+        match rupi::retention::prune(days, cli.session.as_deref()) {
+            Outcome::NoStore => {
+                eprintln!("rupi: --prune-sessions found no session store to work on")
+            }
+            Outcome::Unreadable => {
+                eprintln!("rupi: --prune-sessions could not read the session store")
+            }
+            Outcome::Subagent => eprintln!(
+                "rupi: --prune-sessions is ignored in an agent started by another agent. \
+Deleting sessions is a decision for the command line that started the run."
+            ),
+            Outcome::Swept(pruned) => {
+                // Say what happened even when nothing went, so "nothing was old
+                // enough" is never confused with "there was nothing to look at".
+                eprintln!(
+                    "rupi: pruned {} session(s) and {} spill archive(s) older than {} days",
+                    pruned.transcripts, pruned.spills, days
+                );
+                if pruned.failed > 0 {
+                    eprintln!(
+                        "rupi: {} entries were old enough but could not be removed",
+                        pruned.failed
+                    );
+                }
+                if pruned.stopped_early {
+                    eprintln!(
+                        "rupi: an entry in the session store could not be read, so the \
+sweep stopped there. The count above is not the whole store."
+                    );
+                }
+            }
+        }
+    }
+
     // Two entry points answer before any provider exists, because neither needs
     // one. They must also run before the config is loaded: the tool host is meant
     // to hold no credentials, and a bare machine with no `rupi.json` and no API
