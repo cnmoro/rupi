@@ -140,17 +140,6 @@ fn cutoff(days: u64, now: SystemTime) -> SystemTime {
     asked.min(floor)
 }
 
-/// Whether `path` was last written before `cutoff`.
-///
-/// An unreadable or unrepresentable timestamp counts as recent. A prune must not
-/// delete a file it could not date.
-fn older_than(path: &Path, cutoff: SystemTime) -> bool {
-    match std::fs::symlink_metadata(path).and_then(|meta| meta.modified()) {
-        Ok(modified) => modified < cutoff,
-        Err(_) => false,
-    }
-}
-
 /// Whether this file is a transcript rupi wrote.
 ///
 /// The store is a directory, and `--sessions-dir` can be pointed at the wrong
@@ -172,10 +161,8 @@ fn older_than(path: &Path, cutoff: SystemTime) -> bool {
 /// ones kept forever.
 ///
 /// An unreadable or unrecognized file is kept.
-fn is_a_transcript(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
+fn is_a_transcript(file: &std::fs::File) -> bool {
+    let mut file = file;
     let mut head = vec![0u8; HEADER_PROBE_BYTES];
     let Ok(read) = std::io::Read::read(&mut file, &mut head) else {
         return false;
@@ -203,6 +190,80 @@ fn first_record_type(head: &str) -> Option<&str> {
     // an unterminated value is not one of the names being looked for.
     let end = rest.find('"')?;
     Some(&rest[..end])
+}
+
+/// Whether an opened candidate is still a plain unshared file that expired.
+fn expired_unshared_file(meta: &std::fs::Metadata, cutoff: std::time::SystemTime) -> bool {
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return false;
+        }
+    }
+    meta.modified().is_ok_and(|modified| modified < cutoff)
+}
+
+/// Whether two stats describe the same file, and not two files with one name.
+fn same_identity(_current: &std::fs::Metadata, _inspected: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        _current.dev() == _inspected.dev() && _current.ino() == _inspected.ino()
+    }
+    #[cfg(not(unix))]
+    true
+}
+
+/// Whether the name still leads to the file that was inspected, unchanged.
+///
+/// Everything between opening the candidate and unlinking it is a window in
+/// which the name can be made to lead somewhere else. Unlink removes a name, so
+/// the name is what has to be re-checked, not the handle.
+fn still_same_expired_file(
+    path: &Path,
+    inspected: &std::fs::Metadata,
+    cutoff: std::time::SystemTime,
+) -> bool {
+    let Ok(current) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    same_identity(&current, inspected)
+        && expired_unshared_file(&current, cutoff)
+        && current.len() == inspected.len()
+        && current.modified().ok() == inspected.modified().ok()
+}
+
+/// Open a candidate without following a link or waiting on a named pipe.
+///
+/// A listing says what a name led to a moment ago. This says what it leads to
+/// now, and keeps hold of it.
+fn open_prune_candidate(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+/// The handle of a transcript that may be unlinked, if this name names one.
+///
+/// Every test runs against one open handle, and the name is re-checked against
+/// that handle last, so a name swapped mid-sweep fails the comparison instead of
+/// redirecting the delete.
+fn removable_transcript(path: &Path, cutoff: std::time::SystemTime) -> Option<std::fs::File> {
+    let file = open_prune_candidate(path).ok()?;
+    let inspected = file.metadata().ok()?;
+    (expired_unshared_file(&inspected, cutoff)
+        && is_a_transcript(&file)
+        && still_same_expired_file(path, &inspected, cutoff))
+    .then_some(file)
 }
 
 /// Whether this directory entry is a plain file of this store, and not a name
@@ -239,9 +300,17 @@ fn is_unshared_file(entry: &std::fs::DirEntry) -> bool {
 /// and the answer is `None` so the caller keeps the directory. An archive is
 /// deleted whole, so this is the only thing standing between a misaimed
 /// `--sessions-dir` and somebody's folders.
-fn newest_write(dir: &Path) -> Option<SystemTime> {
-    let mut newest = std::fs::symlink_metadata(dir).ok()?.modified().ok()?;
-    let mut ours = false;
+/// The directory's own stat, every artifact in it, and the newest write across
+/// the two. The artifacts come back so the delete can name them one at a time.
+type Archive = (
+    std::fs::Metadata,
+    Vec<(std::path::PathBuf, std::fs::Metadata)>,
+);
+
+fn newest_write(dir: &Path) -> Option<(SystemTime, Archive)> {
+    let directory = std::fs::symlink_metadata(dir).ok()?;
+    let mut newest = directory.modified().ok()?;
+    let mut artifacts = Vec::new();
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
         let meta = entry.metadata().ok()?;
@@ -256,16 +325,46 @@ fn newest_write(dir: &Path) -> Option<SystemTime> {
         {
             return None;
         }
-        ours = true;
         let modified = meta.modified().ok()?;
         if modified > newest {
             newest = modified;
         }
+        artifacts.push((entry.path(), meta));
     }
     // An empty directory says nothing about who made it. The transcript pass has
     // `is_a_transcript` for exactly this; without a match here, a misaimed
     // `--sessions-dir` whose `spill/` holds somebody's folders lost them whole.
-    ours.then_some(newest)
+    (!artifacts.is_empty()).then_some((newest, (directory, artifacts)))
+}
+
+/// Delete an inspected archive, and nothing else.
+///
+/// `remove_dir_all` deletes what the directory holds when it runs, which is not
+/// the same set that was inspected: a file written in between went with it.
+/// Unlink the inspected artifacts by name, re-checking each against the stat it
+/// was accepted on, then remove the directory. A directory that gained an entry
+/// meanwhile is not empty, so `remove_dir` fails and the archive stays.
+fn remove_expired_archive(
+    dir: &Path,
+    inspected: &std::fs::Metadata,
+    artifacts: &[(std::path::PathBuf, std::fs::Metadata)],
+    cutoff: SystemTime,
+) -> std::io::Result<bool> {
+    let same_directory =
+        |current: &std::fs::Metadata| current.is_dir() && same_identity(current, inspected);
+    for (path, metadata) in artifacts {
+        if !same_directory(&std::fs::symlink_metadata(dir)?)
+            || !still_same_expired_file(path, metadata, cutoff)
+        {
+            return Ok(false);
+        }
+        std::fs::remove_file(path)?;
+    }
+    if !same_directory(&std::fs::symlink_metadata(dir)?) {
+        return Ok(false);
+    }
+    std::fs::remove_dir(dir)?;
+    Ok(true)
 }
 
 /// Delete old sessions under `dir`, as of `now`.
@@ -315,15 +414,18 @@ pub fn prune_in(dir: &Path, days: u64, keep: Option<&str>, now: SystemTime) -> P
         // lossy form. Keep both.
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         let archive = crate::spill::archive_name(&stem);
-        let removable = path.file_stem().and_then(|s| s.to_str()).is_some()
-            && Some(stem.as_ref()) != keep
-            && is_unshared_file(&entry)
-            && older_than(&path, cutoff)
-            && is_a_transcript(&path);
-        if !removable {
+        let named_by_rupi =
+            path.file_stem().and_then(|s| s.to_str()).is_some() && Some(stem.as_ref()) != keep;
+        let removable = named_by_rupi && is_unshared_file(&entry);
+        // Hold the handle until the unlink: it is the proof that the name still
+        // leads to the file every test above was run against.
+        let Some(_candidate) = removable
+            .then(|| removable_transcript(&path, cutoff))
+            .flatten()
+        else {
             survivors.insert(archive);
             continue;
-        }
+        };
         match std::fs::remove_file(&path) {
             Ok(()) => pruned.transcripts += 1,
             Err(_) => {
@@ -371,12 +473,15 @@ pub fn prune_in(dir: &Path, days: u64, keep: Option<&str>, now: SystemTime) -> P
             continue;
         }
         let path = entry.path();
-        match newest_write(&path) {
-            Some(newest) if newest < cutoff => {}
-            _ => continue,
+        let Some((newest, (directory, artifacts))) = newest_write(&path) else {
+            continue;
+        };
+        if newest >= cutoff {
+            continue;
         }
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => pruned.spills += 1,
+        match remove_expired_archive(&path, &directory, &artifacts, cutoff) {
+            Ok(true) => pruned.spills += 1,
+            Ok(false) => {}
             Err(_) => pruned.failed += 1,
         }
     }
@@ -1043,11 +1148,88 @@ mod tests {
     }
 
     #[test]
+    fn an_artifact_written_during_the_sweep_survives_the_archive_delete() {
+        use crate::spill::DIGEST_CHARS;
+        let dir = scratch("archive-race");
+        let now = SystemTime::now();
+        let archive = dir.join("old");
+        std::fs::create_dir_all(&archive).unwrap();
+        let known = archive.join(format!("read-{}.txt", "a".repeat(DIGEST_CHARS)));
+        std::fs::write(&known, "old output").unwrap();
+        set_age(&known, DAY * 30, now);
+        set_age(&archive, DAY * 30, now);
+        let cutoff = now - DAY;
+
+        let (newest, (directory, artifacts)) = newest_write(&archive).unwrap();
+        assert!(newest < cutoff);
+        assert_eq!(artifacts.len(), 1);
+
+        // A tool spills a new artifact after the listing and before the delete.
+        let fresh = archive.join(format!("grep-{}.txt", "b".repeat(DIGEST_CHARS)));
+        std::fs::write(&fresh, "new output").unwrap();
+
+        let removed = remove_expired_archive(&archive, &directory, &artifacts, cutoff);
+        assert!(
+            fresh.exists(),
+            "an artifact written during the sweep was deleted"
+        );
+        assert!(
+            !matches!(removed, Ok(true)),
+            "the archive reported a complete delete with a file still in it"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_swapped_after_inspection_is_not_unlinked() {
+        let dir = scratch("swapped");
+        let now = SystemTime::now();
+        let path = dir.join("old.jsonl");
+        std::fs::write(&path, "{\"type\":\"session\"}\n").unwrap();
+        set_age(&path, DAY * 30, now);
+        let cutoff = now - DAY;
+
+        // The file as the sweep finds it: expired, and a transcript.
+        let file = open_prune_candidate(&path).unwrap();
+        let inspected = file.metadata().unwrap();
+        assert!(expired_unshared_file(&inspected, cutoff));
+        assert!(is_a_transcript(&file));
+        assert!(still_same_expired_file(&path, &inspected, cutoff));
+
+        // The name is made to lead somewhere else, as a prune runs.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "{\"type\":\"session\"}\n").unwrap();
+        set_age(&path, DAY * 30, now);
+
+        assert!(
+            !still_same_expired_file(&path, &inspected, cutoff),
+            "the replacement passed every test the original passed"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_symlink_to_an_expired_transcript_is_not_opened() {
+        let dir = scratch("symlink-candidate");
+        let now = SystemTime::now();
+        let target = dir.join("real.jsonl");
+        std::fs::write(&target, "{\"type\":\"session\"}\n").unwrap();
+        set_age(&target, DAY * 30, now);
+        let alias = dir.join("alias.jsonl");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+
+        assert!(open_prune_candidate(&alias).is_err());
+        assert!(removable_transcript(&alias, now - DAY).is_none());
+        assert!(target.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_file_with_no_readable_date_is_kept() {
-        assert!(!older_than(
-            Path::new("/this/path/does/not/exist"),
-            SystemTime::now()
-        ));
+        assert!(
+            removable_transcript(Path::new("/this/path/does/not/exist"), SystemTime::now())
+                .is_none()
+        );
     }
 
     #[test]
