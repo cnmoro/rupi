@@ -2354,6 +2354,11 @@ fn execute_search_code(args: &Value) -> String {
     if !path.is_dir() {
         return format!("Error: not a directory: {}", path.display());
     }
+    // The model writes these arguments. A blank query matches nothing and
+    // `top_k: 0` keeps nothing, so neither is worth building an index for.
+    if query.trim().is_empty() || top_k == 0 {
+        return crate::code_search::format_results(query, &[]);
+    }
 
     // Try semantic search first (requires model), fall back to keyword search
     let start = std::time::Instant::now();
@@ -4472,7 +4477,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let file_path = dir.join("truncated.html");
         // Simulate truncated JSON: valid JSON but with raw_arguments containing partial content
-        let raw = r#"{"file_path":"/tmp/rupi-tools-test-trunc-valid/truncated.html","content":"<html><body><h1>Hello</h1>"}"#;
+        let raw = serde_json::json!({
+            "file_path": file_path.to_string_lossy(),
+            "content": "<html><body><h1>Hello</h1>"
+        });
         let tc = ToolCall {
             id: "test".into(),
             name: "write".into(),
@@ -4640,5 +4648,18 @@ mod tests {
         };
         let result = execute_tool(&tc, &ToolContext::new());
         assert!(result.contains("missing"));
+    }
+
+    #[test]
+    fn search_code_with_zero_results_skips_indexing() {
+        let dir = std::env::temp_dir().join(format!("rupi-search-zero-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let result = execute_search_code(&serde_json::json!({
+            "path": &dir,
+            "query": "fixture",
+            "top_k": 0
+        }));
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(result, "No results found for: fixture\n");
     }
 }

@@ -276,16 +276,15 @@ fn answer_after(path: std::path::PathBuf, delay: Duration) -> std::thread::JoinH
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn reads_that_block_wait_once_between_them() {
+async fn three_reads_block_at_the_same_time() {
     let _turn = turn().lock().await;
     use std::os::unix::ffi::OsStrExt;
 
-    const DELAY: Duration = Duration::from_millis(250);
     const PIPES: usize = 3;
 
     let dir = scratch("concurrent");
     let mut calls = Vec::new();
-    let mut writers = Vec::new();
+    let mut pending = Vec::new();
     for n in 0..PIPES {
         let path = dir.join(format!("pipe{}", n));
         let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
@@ -303,43 +302,67 @@ async fn reads_that_block_wait_once_between_them() {
             }),
             raw_arguments: None,
         });
-        writers.push(answer_after(path, DELAY));
+        pending.push(path);
     }
 
     let session = session_with(calls);
-    let started = Instant::now();
-    run_prompt(&session, "search all three").await;
-    let elapsed = started.elapsed();
-    for writer in writers {
-        let _ = writer.join();
-    }
+    let answer_readers = async {
+        // Keep each writer open until all three readers arrive. Opening the
+        // last writer proves that all three reads are in flight together.
+        let mut held = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pending.is_empty() && Instant::now() < deadline {
+            pending.retain(|path| {
+                if let Some(pipe) = take_write_end(path) {
+                    held.push(pipe);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !pending.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let overlapping = held.len();
+        for mut pipe in held {
+            pipe.write_all(b"needle here\n").unwrap();
+        }
+
+        // On regression, release readers that can only start after their
+        // predecessors finish so the prompt can still return before we assert.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pending.is_empty() && Instant::now() < deadline {
+            pending.retain(|path| {
+                if let Some(mut pipe) = take_write_end(path) {
+                    pipe.write_all(b"needle here\n").unwrap();
+                    false
+                } else {
+                    true
+                }
+            });
+            if !pending.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        overlapping
+    };
+    let (finished, overlapping) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            run_prompt(&session, "search all three")
+        ),
+        answer_readers
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    finished.expect("the search prompt did not finish");
+    assert_eq!(overlapping, PIPES, "all three reads must overlap");
 
     let results = tool_results(&session).await;
     assert_eq!(results.len(), PIPES, "{:?}", results);
-
-    // Asserted, not skipped. A search that did not read the pipes blocked on
-    // nothing, so the timing below would pass whatever the harness did -- and
-    // this is the only test that proves the batch is concurrent at all.
     for (id, text) in &results {
-        assert!(
-            text.contains("needle"),
-            "{} did not read its pipe, so there was nothing to measure: {}",
-            id,
-            text
-        );
+        assert!(text.contains("needle"), "{} read nothing: {}", id, text);
     }
-
-    // Serial would be three waits. Two is already proof of overlap, and leaves
-    // room for a loaded machine.
-    let serial = DELAY * PIPES as u32;
-    assert!(
-        elapsed < serial - DELAY / 2,
-        "{} reads took {:?}; one after another would be about {:?}",
-        PIPES,
-        elapsed,
-        serial
-    );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A gate switched on while the response is already being executed.

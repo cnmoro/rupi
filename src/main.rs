@@ -373,31 +373,46 @@ async fn run_rpc_mode(
 
     let (output_tx, mut output_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
-    let _writer = tokio::spawn(async move {
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let writer = tokio::spawn(async move {
         let mut out = stdout();
-        while let Some(line) = output_rx.recv().await {
-            let _ = out.write_all(line.as_bytes()).await;
-            let _ = out.flush().await;
+        loop {
+            let line = tokio::select! {
+                biased;
+                _ = &mut shutdown_rx, if !output_rx.is_closed() => {
+                    // Drain responses already queued at EOF without waiting for
+                    // background prompts or loops to drop their sender clones.
+                    output_rx.close();
+                    output_rx.recv().await
+                }
+                line = output_rx.recv() => line,
+            };
+            let Some(line) = line else { break };
+            if out.write_all(line.as_bytes()).await.is_err() || out.flush().await.is_err() {
+                break;
+            }
         }
     });
 
     let mut stdin_reader = BufReader::new(stdin());
-    let mut line_buf = String::new();
+    let mut line_buf = Vec::new();
 
     loop {
         line_buf.clear();
-        match stdin_reader.read_line(&mut line_buf).await {
+        // Frame the request before decoding it. An invalid UTF-8 line
+        // is a malformed request, while an I/O error ends the stream.
+        match stdin_reader.read_until(b'\n', &mut line_buf).await {
             Ok(0) => break,
             Ok(_) => {}
             Err(_) => break,
         }
 
-        let trimmed = line_buf.trim().to_string();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let command: RpcCommand = match serde_json::from_str(&trimmed) {
+        let parsed = match std::str::from_utf8(&line_buf) {
+            Ok(line) if line.trim().is_empty() => continue,
+            Ok(line) => serde_json::from_str(line.trim()).map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let command: RpcCommand = match parsed {
             Ok(cmd) => cmd,
             Err(e) => {
                 let error_resp = rupi::rpc::types::RpcResponse::error(
@@ -412,6 +427,9 @@ async fn run_rpc_mode(
 
         handler.handle(command, output_tx.clone()).await;
     }
+    // Stdin reached EOF. Let the writer flush what is already queued.
+    let _ = shutdown_tx.send(());
+    let _ = writer.await;
 }
 
 async fn run_interactive_mode(

@@ -42,7 +42,7 @@ const MAX_ATTEMPTS: u32 = 16;
 /// 24 hex characters is 96 bits. A collision inside one session is not credible,
 /// and a collision is caught anyway: an existing file is compared byte for byte
 /// before it is reused.
-const DIGEST_CHARS: usize = 24;
+pub(crate) const DIGEST_CHARS: usize = 24;
 
 /// Hex digest of the content, used as its address.
 fn digest(content: &str) -> String {

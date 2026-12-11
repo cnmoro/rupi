@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -77,19 +78,19 @@ fn language_for_ext(ext: &str) -> Option<&'static str> {
     match ext {
         "rs" => Some("rust"),
         "py" => Some("python"),
-        "js" | "jsx" => Some("javascript"),
-        "ts" | "tsx" => Some("typescript"),
+        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
+        "ts" | "tsx" | "mts" | "cts" => Some("typescript"),
         "go" => Some("go"),
         "java" => Some("java"),
         "rb" => Some("ruby"),
         "c" | "h" => Some("c"),
-        "cpp" | "hpp" | "cc" | "cxx" => Some("cpp"),
+        "cpp" | "hpp" | "cc" | "cxx" | "C" => Some("cpp"),
         "cs" => Some("csharp"),
         "swift" => Some("swift"),
         "kt" | "kts" => Some("kotlin"),
         "scala" => Some("scala"),
         "php" => Some("php"),
-        "r" => Some("r"),
+        "r" | "R" => Some("r"),
         "m" => Some("matlab"),
         "lua" => Some("lua"),
         "sh" | "bash" | "zsh" => Some("shell"),
@@ -107,11 +108,18 @@ fn language_for_ext(ext: &str) -> Option<&'static str> {
 
 /// Get a tree-sitter Language for a given language name.
 /// Returns None for unsupported languages (falls back to line-based chunking).
-fn tree_sitter_language(lang: &str) -> Option<Language> {
+fn tree_sitter_language(lang: &str, file_path: &str) -> Option<Language> {
     match lang {
         "rust" => Some(Language::new(tree_sitter_rust::LANGUAGE)),
         "python" => Some(Language::new(tree_sitter_python::LANGUAGE)),
         "javascript" => Some(Language::new(tree_sitter_javascript::LANGUAGE)),
+        "typescript"
+            if Path::new(file_path)
+                .extension()
+                .is_some_and(|ext| ext == "tsx") =>
+        {
+            Some(Language::new(tree_sitter_typescript::LANGUAGE_TSX))
+        }
         "typescript" => Some(Language::new(tree_sitter_typescript::LANGUAGE_TYPESCRIPT)),
         "go" => Some(Language::new(tree_sitter_go::LANGUAGE)),
         "c" => Some(Language::new(tree_sitter_c::LANGUAGE)),
@@ -125,8 +133,9 @@ fn tree_sitter_language(lang: &str) -> Option<Language> {
 
 /// Standard file extensions for code files.
 const CODE_EXTENSIONS: &[&str] = &[
-    "rs", "py", "js", "jsx", "ts", "tsx", "go", "java", "rb", "c", "h", "cpp", "hpp", "cc", "cs",
-    "swift", "kt", "kts", "scala", "php", "r", "lua", "sh", "bash", "zsh", "sql",
+    "rs", "py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "go", "java", "rb", "c", "h",
+    "cpp", "hpp", "cc", "cxx", "C", "cs", "swift", "kt", "kts", "scala", "php", "r", "R", "lua",
+    "sh", "bash", "zsh", "sql",
 ];
 
 /// Directories to always skip.
@@ -160,7 +169,7 @@ const SKIP_DIRS: &[&str] = &[
     "CVS",
 ];
 
-/// Desired chunk length in characters (matching seemb's 1500).
+/// Target chunk length in source bytes.
 const DESIRED_CHUNK_LENGTH: usize = 1500;
 
 /// Walk files in a directory matching code extensions.
@@ -257,11 +266,10 @@ fn merge_node_depth(
         let child = &children[index];
         let start = child.start_byte();
         let mut end = child.end_byte();
-        let mut length = end - start;
         index += 1;
 
         // If this single chunk is too large, recurse to split it
-        if length > desired_length {
+        if end - start > desired_length {
             groups.extend(merge_node_depth(child, desired_length, depth + 1));
             continue;
         }
@@ -269,12 +277,10 @@ fn merge_node_depth(
         // Merge adjacent children while they fit
         while index < children.len() {
             let next = &children[index];
-            let next_len = next.end_byte() - next.start_byte();
-            if length + next_len > desired_length {
+            if next.end_byte() - start > desired_length {
                 break;
             }
             end = next.end_byte();
-            length = end - start;
             index += 1;
         }
 
@@ -284,8 +290,7 @@ fn merge_node_depth(
     groups
 }
 
-/// Merge adjacent chunks up to desired_length.
-/// Mirrors seemb's _merge_adjacent_chunks.
+/// Merge adjacent chunks up to desired_length, counting gaps in the source span.
 fn merge_adjacent_chunks(chunks: &[ChunkBoundary], desired_length: usize) -> Vec<ChunkBoundary> {
     if chunks.is_empty() {
         return Vec::new();
@@ -294,22 +299,17 @@ fn merge_adjacent_chunks(chunks: &[ChunkBoundary], desired_length: usize) -> Vec
     let mut merged = Vec::new();
     let mut current_start = chunks[0].start;
     let mut current_end = chunks[0].end;
-    let mut current_length = current_end - current_start;
 
     for group in chunks.iter().skip(1) {
-        let length = group.end - group.start;
-
-        if current_length + length > desired_length {
+        if group.end - current_start > desired_length {
             merged.push(ChunkBoundary {
                 start: current_start,
                 end: current_end,
             });
             current_start = group.start;
             current_end = group.end;
-            current_length = length;
         } else {
             current_end = group.end;
-            current_length += length;
         }
     }
 
@@ -377,14 +377,6 @@ fn floor_char_boundary(source: &str, index: usize) -> usize {
     index
 }
 
-/// Convert byte offset to 1-indexed line number.
-fn byte_to_line(source: &str, byte_offset: usize) -> usize {
-    source[..floor_char_boundary(source, byte_offset)]
-        .lines()
-        .count()
-        .max(1)
-}
-
 /// Split a file's content into chunks using AST-aware or line-based chunking.
 pub fn chunk_file(file_path: &str, content: &str, language: Option<String>) -> Vec<CodeChunk> {
     let trimmed = content.trim();
@@ -395,7 +387,7 @@ pub fn chunk_file(file_path: &str, content: &str, language: Option<String>) -> V
     // Try AST chunking if language is supported
     let boundaries = language
         .as_deref()
-        .and_then(tree_sitter_language)
+        .and_then(|lang| tree_sitter_language(lang, file_path))
         .map(|lang| chunk_ast(content, &lang, DESIRED_CHUNK_LENGTH))
         .unwrap_or_else(|| chunk_lines(content, DESIRED_CHUNK_LENGTH));
 
@@ -403,20 +395,30 @@ pub fn chunk_file(file_path: &str, content: &str, language: Option<String>) -> V
         return Vec::new();
     }
 
-    let source_len = content.len();
+    // A newline belongs to the line it terminates. Count newlines strictly
+    // before each offset, indexing them once instead of rescanning each prefix.
+    let newlines: Vec<_> = content
+        .match_indices('\n')
+        .map(|(offset, _)| offset)
+        .collect();
+    let line_at = |offset| newlines.partition_point(|&newline| newline < offset) + 1;
     boundaries
         .into_iter()
-        .map(|b| {
+        .filter_map(|b| {
             // Both ends land on characters, whatever the arithmetic produced.
-            let end = floor_char_boundary(content, b.end.min(source_len));
+            let end = floor_char_boundary(content, b.end);
             let start = floor_char_boundary(content, b.start).min(end);
-            CodeChunk {
-                file_path: file_path.to_string(),
-                start_line: byte_to_line(content, start),
-                end_line: byte_to_line(content, end.saturating_sub(1)),
-                content: content[start..end].to_string(),
-                language: language.clone(),
+            let text = &content[start..end];
+            if text.trim().is_empty() {
+                return None;
             }
+            Some(CodeChunk {
+                file_path: file_path.to_string(),
+                start_line: line_at(start),
+                end_line: line_at(end.saturating_sub(1).max(start)),
+                content: text.to_string(),
+                language: language.clone(),
+            })
         })
         .collect()
 }
@@ -426,16 +428,15 @@ pub fn index_path(path: &Path) -> Vec<CodeChunk> {
     let files = walk_code_files(path);
     let mut all_chunks = Vec::new();
     for file_path in &files {
-        if std::fs::metadata(file_path).map_or(true, |m| m.len() > 1_000_000) {
+        if std::fs::metadata(file_path).map_or(true, |m| m.len() > MAX_INDEXED_FILE_BYTES) {
             continue;
         }
-        let content = match std::fs::read_to_string(file_path) {
-            Ok(c) => c,
-            Err(_) => continue,
+        let Some(content) = std::fs::File::open(file_path)
+            .ok()
+            .and_then(read_indexable_source)
+        else {
+            continue;
         };
-        if content.len() > 1_000_000 {
-            continue; // skip files > 1MB
-        }
         let rel = file_path
             .strip_prefix(path)
             .unwrap_or(file_path)
@@ -447,6 +448,17 @@ pub fn index_path(path: &Path) -> Vec<CodeChunk> {
         all_chunks.extend(chunks);
     }
     all_chunks
+}
+
+fn read_indexable_source(reader: impl Read) -> Option<String> {
+    // Metadata can be stale by the time the file is read. One extra byte
+    // distinguishes a file at the limit from an oversized one.
+    let mut content = String::new();
+    reader
+        .take(MAX_INDEXED_FILE_BYTES + 1)
+        .read_to_string(&mut content)
+        .ok()?;
+    (content.len() as u64 <= MAX_INDEXED_FILE_BYTES).then_some(content)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -643,7 +655,10 @@ impl CachedRepository {
             let content = if stamp.len > MAX_INDEXED_FILE_BYTES {
                 String::new()
             } else {
-                std::fs::read_to_string(&path).unwrap_or_default()
+                std::fs::File::open(&path)
+                    .ok()
+                    .and_then(read_indexable_source)
+                    .unwrap_or_default()
             };
             let content_hash = content_digest(&content);
 
@@ -849,10 +864,22 @@ fn ranking_boost(chunk: &CodeChunk) -> f32 {
         .any(|prefix| line.starts_with(prefix))
     });
     let mut boost = if has_def { 1.15 } else { 1.0 };
-    if chunk.file_path.contains("/test") || chunk.file_path.starts_with("test") {
+    let path = Path::new(&chunk.file_path);
+    let mut directories = path.parent().into_iter().flat_map(Path::iter);
+    let test_file = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            matches!(stem, "test" | "tests") || stem.starts_with("test_") || stem.ends_with("_test")
+        });
+    if test_file
+        || directories
+            .clone()
+            .any(|name| name == "test" || name == "tests")
+    {
         boost *= 0.85;
     }
-    if chunk.file_path.contains("/example") {
+    if directories.any(|name| name == "example" || name == "examples") {
         boost *= 0.9;
     }
     boost
@@ -1043,18 +1070,27 @@ fn lexical_terms(text: &str) -> Vec<String> {
     terms
 }
 
-/// The words inside an identifier, from `snake_case` and `camelCase` alike.
+/// The words inside an identifier, including acronym runs such as `HTTPServer`.
 fn split_identifier(identifier: &str) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     for piece in identifier.split('_') {
         let mut start = 0usize;
         let mut previous_lower = false;
-        for (at, character) in piece.char_indices() {
-            if character.is_uppercase() && previous_lower && at > start {
+        let mut previous_upper = false;
+        let mut characters = piece.char_indices().peekable();
+        while let Some((at, character)) = characters.next() {
+            let uppercase = character.is_uppercase();
+            // In HTTPServer, S ends the uppercase run and begins the next word.
+            let starts_word_after_acronym = previous_upper
+                && characters
+                    .peek()
+                    .is_some_and(|(_, next)| next.is_lowercase());
+            if uppercase && (previous_lower || starts_word_after_acronym) {
                 parts.push(piece[start..at].to_lowercase());
                 start = at;
             }
             previous_lower = character.is_lowercase() || character.is_numeric();
+            previous_upper = uppercase;
         }
         if start < piece.len() {
             parts.push(piece[start..].to_lowercase());
@@ -1337,6 +1373,9 @@ impl CodeSearchIndex {
 
 /// Format search results for display.
 pub fn format_results(query: &str, results: &[CodeSearchResult]) -> String {
+    const PREVIEW_LINES: usize = 5;
+    const PREVIEW_LINE_BYTES: usize = 2000;
+
     if results.is_empty() {
         return format!("No results found for: {}\n", query);
     }
@@ -1371,11 +1410,17 @@ pub fn format_results(query: &str, results: &[CodeSearchResult]) -> String {
                 r.score
             )),
         }
-        // Show first 5 lines of the chunk
-        for line in r.chunk.content.lines().take(5) {
-            out.push_str(&format!("  {}\n", line));
+        let mut lines = r.chunk.content.lines();
+        for line in lines.by_ref().take(PREVIEW_LINES) {
+            let end = floor_char_boundary(line, PREVIEW_LINE_BYTES);
+            out.push_str("  ");
+            out.push_str(&line[..end]);
+            if end < line.len() {
+                out.push('…');
+            }
+            out.push('\n');
         }
-        if r.chunk.content.lines().count() > 5 {
+        if lines.next().is_some() {
             out.push_str("  ...\n");
         }
         out.push('\n');
@@ -1479,6 +1524,33 @@ pub fn search_keyword(chunks: &[CodeChunk], query: &str, top_k: usize) -> Vec<Co
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn search_ranking_recognizes_test_and_example_path_components() {
+        use super::{ranking_boost, CodeChunk};
+
+        for (file_path, expected) in [
+            ("testing.rs", 1.0),
+            ("src/testament/item.rs", 1.0),
+            ("src/example_config/item.rs", 1.0),
+            ("test/item.rs", 0.85),
+            ("src/tests/item.rs", 0.85),
+            ("test_item.py", 0.85),
+            ("src/item_test.go", 0.85),
+            ("examples/item.rs", 0.9),
+            ("src/example/item.rs", 0.9),
+            ("examples/tests/item.rs", 0.85 * 0.9),
+        ] {
+            let chunk = CodeChunk {
+                file_path: file_path.into(),
+                start_line: 1,
+                end_line: 1,
+                content: "quokka".into(),
+                language: None,
+            };
+            assert_eq!(ranking_boost(&chunk), expected, "{file_path}");
+        }
+    }
 
     /// A query, and the one place in the tree that answers it.
     struct Judged {
@@ -1732,7 +1804,13 @@ mod tests {
     fn splitting_an_identifier_keeps_digits_and_drops_single_letters() {
         assert_eq!(split_identifier("sha256Digest"), vec!["sha256", "digest"]);
         assert_eq!(split_identifier("a_window"), vec!["window"]);
-        assert_eq!(split_identifier("HTTPServer"), vec!["httpserver"]);
+        assert_eq!(split_identifier("HTTPServer"), vec!["http", "server"]);
+        assert_eq!(
+            split_identifier("parseHTTPResponse"),
+            vec!["parse", "http", "response"]
+        );
+        assert_eq!(split_identifier("HTTP"), vec!["http"]);
+        assert_eq!(split_identifier("ÉÉServeur"), vec!["éé", "serveur"]);
     }
 
     #[test]
@@ -2299,6 +2377,41 @@ mod tests {
     }
 
     #[test]
+    fn source_read_stops_one_byte_after_the_indexing_limit() {
+        let bytes = vec![b'x'; MAX_INDEXED_FILE_BYTES as usize + 2];
+        let mut stream = std::io::Cursor::new(&bytes);
+        assert!(read_indexable_source(&mut stream).is_none());
+        assert_eq!(stream.position(), MAX_INDEXED_FILE_BYTES + 1);
+        assert_eq!(
+            read_indexable_source(&bytes[..MAX_INDEXED_FILE_BYTES as usize])
+                .unwrap()
+                .len() as u64,
+            MAX_INDEXED_FILE_BYTES
+        );
+    }
+
+    #[test]
+    fn typescript_grammar_matches_the_source_extension() {
+        for (path, source) in [
+            ("fixture.ts", "const value = <number>input;"),
+            ("fixture.tsx", "const view = <section>Hello</section>;"),
+        ] {
+            let ext = Path::new(path).extension().unwrap().to_str().unwrap();
+            let language = language_for_ext(ext).unwrap();
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_language(language, path).unwrap())
+                .unwrap();
+            let tree = parser.parse(source, None).unwrap();
+            assert!(
+                !tree.root_node().has_error(),
+                "{path}: {}",
+                tree.root_node().to_sexp()
+            );
+        }
+    }
+
+    #[test]
     fn a_multibyte_character_does_not_panic_the_chunker() {
         // A box-drawing character in a source file took the whole process down:
         // the chunk ended right after it, and `end - 1` landed inside it.
@@ -2327,12 +2440,29 @@ mod tests {
     }
 
     #[test]
-    fn byte_to_line_accepts_an_offset_inside_a_character() {
-        let source = "primeira linha\nsegunda ─ linha\n";
-        let inside = source.find('─').expect("the character is there") + 1;
-        // One line, no panic. The offset is clamped down to the character.
-        assert_eq!(byte_to_line(source, inside), 2);
-        assert_eq!(byte_to_line(source, usize::MAX), 2);
+    fn chunking_skips_standalone_blank_spans() {
+        let line = "x".repeat(DESIRED_CHUNK_LENGTH);
+        for newline in ["\n", "\r\n"] {
+            let source = [line.as_str(), &" ".repeat(1500), "second", ""].join(newline);
+            let chunks = chunk_file("fixture.sh", &source, None);
+            assert_eq!(chunks.len(), 2);
+            assert_eq!((chunks[0].start_line, chunks[1].start_line), (1, 3));
+        }
+    }
+
+    #[test]
+    fn chunk_ranges_include_the_first_byte_of_each_line() {
+        let long_line = "─".repeat(501);
+        for newline in ["\n", "\r\n"] {
+            let source = ["", long_line.as_str(), "─"].join(newline);
+            let chunks = chunk_file("fixture.sh", &source, None);
+            assert_eq!(chunks.len(), 2);
+            assert_eq!(chunks[0].start_line, 2);
+            assert_eq!(chunks[0].end_line, 2);
+            assert_eq!(chunks[1].content, "─");
+            assert_eq!(chunks[1].start_line, 3);
+            assert_eq!(chunks[1].end_line, 3);
+        }
     }
     use super::*;
 
@@ -2376,6 +2506,16 @@ mod tests {
             expected.truncate(k);
             assert_eq!(scored, expected);
         }
+    }
+
+    #[test]
+    fn chunk_merging_counts_the_bytes_between_children() {
+        let source = format!("fn first() {{}}\n{}fn second() {{}}", "\n".repeat(1500));
+        let chunks = chunk_file("fixture.rs", &source, Some("rust".into()));
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].content, "fn first() {}");
+        assert_eq!(chunks[1].content, "fn second() {}");
+        assert_eq!(chunks[1].start_line, 1502);
     }
 
     #[test]
@@ -2601,6 +2741,9 @@ class Foo:
         assert_eq!(language_for_ext("rs"), Some("rust"));
         assert_eq!(language_for_ext("py"), Some("python"));
         assert_eq!(language_for_ext("js"), Some("javascript"));
+        assert_eq!(language_for_ext("C"), Some("cpp"));
+        assert_eq!(language_for_ext("c"), Some("c"));
+        assert_eq!(language_for_ext("R"), Some("r"));
         assert_eq!(language_for_ext("nonexistent"), None);
     }
 
@@ -2611,6 +2754,14 @@ class Foo:
         assert!(tokens.contains(&"world".to_string()));
         assert!(tokens.contains(&"foo_bar".to_string()));
         assert!(!tokens.contains(&"a".to_string())); // too short
+    }
+
+    #[test]
+    fn walk_includes_cxx_sources() {
+        let dir = sample_tree("cxx", &[("fixture.cxx", "int unique_cpp_symbol();")]);
+        let files = walk_code_files(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, [dir.join("fixture.cxx")]);
     }
 
     #[test]
@@ -2693,6 +2844,33 @@ class Foo:
         let formatted = format_results("main function", &results);
         assert!(formatted.contains("src/main.rs"));
         assert!(formatted.contains("fn main()"));
+    }
+
+    #[test]
+    fn formatted_previews_bound_long_lines_at_utf8_boundaries() {
+        let exact = "a".repeat(2000);
+        let wide = "界".repeat(1000);
+        let results = [CodeSearchResult {
+            chunk: CodeChunk {
+                file_path: "fixture.sh".into(),
+                start_line: 1,
+                end_line: 6,
+                content: format!("{exact}\n{wide}\nthird\nfourth\nfifth\nsixth"),
+                language: None,
+            },
+            score: 1.0,
+            similarity: None,
+        }];
+        let formatted = format_results("fixture", &results);
+        let mut preview = formatted.lines().filter_map(|line| line.strip_prefix("  "));
+        assert_eq!(preview.next(), Some(exact.as_str()));
+        let shortened = preview.next().unwrap();
+        assert_eq!(shortened.len(), 1998 + "…".len());
+        assert!(shortened.ends_with('…'));
+        assert_eq!(
+            preview.collect::<Vec<_>>(),
+            ["third", "fourth", "fifth", "..."]
+        );
     }
 
     #[test]
