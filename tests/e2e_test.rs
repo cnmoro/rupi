@@ -24,8 +24,7 @@ fn load_e2e_config() -> Option<RupiConfig> {
                 base_url: Some(base_url),
                 api_key: Some(api_key),
                 model_tag: Some(model_tag),
-                opencode_api_key: None,
-                opencode_provider: None,
+                ..Default::default()
             });
         }
     }
@@ -81,8 +80,7 @@ fn load_e2e_config() -> Option<RupiConfig> {
                     base_url: Some(base_url),
                     api_key: Some(api_key),
                     model_tag: Some(model),
-                    opencode_api_key: None,
-                    opencode_provider: None,
+                    ..Default::default()
                 });
             }
         }

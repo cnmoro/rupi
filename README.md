@@ -23,35 +23,68 @@ All values can be overridden via CLI flags (`--base-url`, `--api-key`, `--model`
 
 The config file is optional when `--base-url`, `--api-key` and `--model` are all supplied — useful when running rupi somewhere without a writable `$HOME`.
 
-### Opencode Go / Zen (zero-config alternative)
+### Opencode (zero-config alternative)
 
-Instead of finding an API key and base URL, set `opencode_api_key` in your config:
+Opencode v2 no longer hands out a static key to paste. It signs in through a
+device-code flow and keeps a rotating token of its own. Sign in with opencode,
+then tell rupi to use that account:
 
 ```json
 // ~/.config/rupi.json
 {
-  "opencode_api_key": "oc_...",
-  "opencode_provider": "go"
+  "opencode": true
 }
 ```
 
-This uses opencode.ai's API directly — no separate base URL or model tag needed. Two tiers:
+```
+opencode auth login
+```
 
-- **Opencode Go** (`"opencode_provider": "go"`, default) — `https://opencode.ai/zen/go/v1`. Models: deepseek-v4-flash, deepseek-v4-pro, kimi-k2.5, minimax-m2.7, glm-5, mimo-v2.5-pro.
-- **Opencode Zen** (`"opencode_provider": "zen"`) — `https://opencode.ai/zen/v1`. Models: gpt-5.1-codex-max, claude-sonnet-4-6, gemini-3.1-pro, gpt-5-nano, claude-haiku-4-5.
+Rupi reads the current token through `opencode auth export` at startup and never
+refreshes it. A refresh rotates the refresh token, and two programs taking turns
+with one rotating token is how both end up logged out. Opencode refreshes on its
+own schedule. When the token has expired, rupi says so and names the command
+that signs in again.
 
-For opencode.ai endpoints rupi sends a `rupi/<version>` User-Agent and an `x-opencode-session` header (one stable id per run; set `RUPI_SESSION_ID` to choose it), which the Go plan requires.
+An explicit key still works, for a key issued in the OpenCode Console:
 
-Default model is `deepseek-v4-flash` for both providers. Override with `--model` or set `model_tag` in config.
+```json
+{
+  "opencode_api_key": "oc_..."
+}
+```
+
+`OPENCODE_API_KEY` in the environment works too, and a key named anywhere wins
+over the signed-in account.
+
+Two gateways, both OpenAI-compatible:
+
+- **Opencode** (default) — `https://opencode.ai/inference/openai/v1`. Any account
+  may call it. Free models carry a `-free` suffix and a usage limit.
+- **Opencode Go** (`"opencode_provider": "opencode-go"`) — `https://opencode.ai/inference/go/openai/v1`,
+  for an OpenCode Go subscription.
+
+The older `zen` URLs are retired. A config that still names `"opencode_provider":
+"zen"` is served by the ordinary gateway instead of being refused.
+
+For opencode.ai endpoints rupi sends a `rupi/<version>` User-Agent and an
+`x-opencode-session` header (one stable id per run; set `RUPI_SESSION_ID` to
+choose it), which the Go plan requires.
+
+Default model is `deepseek-v4.1-flash-free`. Override with `--model` or set
+`model_tag` in config.
 
 List available models with:
 
 ```
 ./rupi --list-opencode-models
-./rupi --list-opencode-models --opencode-provider zen
+./rupi --list-opencode-models --opencode-provider opencode-go
 ```
 
-The list is fetched from `https://models.dev/api.json` (same source opencode uses), with a bundled snapshot as fallback.
+The list is fetched from `https://models.dev/api.json` (same source opencode
+uses), with a bundled snapshot as fallback. That catalog runs ahead of the
+gateway: a model it lists can answer `400 Model is unavailable`. The gateway's
+own `/models` is the authoritative list.
 
 ## Modes
 

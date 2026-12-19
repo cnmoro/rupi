@@ -142,8 +142,8 @@ pub struct Cli {
     #[arg(long)]
     pub list_opencode_models: bool,
 
-    /// Opencode provider variant: "go" (default) or "zen"
-    #[arg(long, default_value = "go")]
+    /// Opencode provider: "opencode" (default) or "opencode-go" for a Go subscription
+    #[arg(long, default_value = "opencode")]
     pub opencode_provider: String,
 }
 
