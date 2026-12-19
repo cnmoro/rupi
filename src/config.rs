@@ -1,7 +1,20 @@
 use std::path::PathBuf;
 
+/// The OpenAI-compatible gateway opencode v2 serves its models from.
+pub const OPENCODE_GATEWAY: &str = "https://opencode.ai/inference/openai/v1";
+
+/// The gateway reserved for an OpenCode Go subscription.
+pub const OPENCODE_GO_GATEWAY: &str = "https://opencode.ai/inference/go/openai/v1";
+
+/// The model rupi asks for when opencode mode names none.
+///
+/// A free model, because opencode mode says nothing about a subscription. Any
+/// hardcoded id goes stale as the gateway's line-up turns over, so this is a
+/// starting point and not a promise: `--list-opencode-models` names the rest.
+pub const OPENCODE_DEFAULT_MODEL: &str = "deepseek-v4.1-flash-free";
+
 /// Configuration loaded from ~/.config/rupi.json
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RupiConfig {
     #[serde(default)]
     pub base_url: Option<String>,
@@ -13,6 +26,14 @@ pub struct RupiConfig {
     pub opencode_api_key: Option<String>,
     #[serde(rename = "opencode_provider", default)]
     pub opencode_provider: Option<String>,
+    /// Use opencode's own signed-in account, without naming a key here.
+    ///
+    /// Opencode v2 no longer hands out a static key to paste: it signs in
+    /// through a device-code flow and keeps a rotating token of its own. Setting
+    /// this says "ask opencode", and leaves the credential where opencode can
+    /// still refresh it.
+    #[serde(rename = "opencode", default)]
+    pub opencode: bool,
 }
 
 impl RupiConfig {
@@ -39,8 +60,9 @@ impl RupiConfig {
         let config: RupiConfig = serde_json::from_str(&contents)
             .map_err(|e| format!("Failed to parse {}: {}", path.display(), e))?;
 
-        // If opencode_api_key is set, skip standard field validation
-        if config.opencode_api_key.is_some() {
+        // Opencode mode brings its own base URL and its own credential, so the
+        // three standard fields are not the ones that have to be there.
+        if config.is_opencode() {
             return Ok(config);
         }
 
@@ -63,24 +85,36 @@ impl RupiConfig {
             .unwrap_or(self.api_key.as_deref().unwrap_or(""))
     }
 
-    /// Resolve the effective base URL — uses opencode URL if opencode_api_key is set.
-    pub fn effective_base_url(&self) -> &str {
-        if self.opencode_api_key.is_some() {
-            match self.opencode_provider.as_deref() {
-                Some("zen") => "https://opencode.ai/zen/v1",
-                _ => "https://opencode.ai/zen/go/v1",
-            }
-        } else {
-            self.base_url.as_deref().unwrap_or("")
-        }
+    /// Whether this config asks for opencode's hosted models.
+    pub fn is_opencode(&self) -> bool {
+        self.opencode || self.opencode_api_key.is_some()
     }
 
-    /// Get the opencode provider variant ("go" or "zen").
-    pub fn opencode_variant(&self) -> &str {
-        match self.opencode_provider.as_deref() {
-            Some("zen") => "zen",
-            _ => "go",
+    /// Resolve the effective base URL — an opencode gateway in opencode mode.
+    ///
+    /// Opencode v2 serves inference under `/inference`, in two gateways: one for
+    /// the models any account may call, one for an OpenCode Go subscription. The
+    /// `zen` URLs this used to choose between are retired, and the old `go` one
+    /// now refuses any request that carries no `x-opencode-session` header,
+    /// which is not a header rupi sends. As before, opencode mode answers with
+    /// its own gateway and not with a `base_url` left in the file.
+    pub fn effective_base_url(&self) -> &str {
+        if self.is_opencode() {
+            return opencode_gateway(self.opencode_provider.as_deref());
         }
+        self.base_url.as_deref().unwrap_or("")
+    }
+}
+
+/// The gateway a provider name selects.
+///
+/// `zen` is accepted and answered with the ordinary gateway: it names a service
+/// that no longer exists, and refusing an old config file outright would be a
+/// worse answer than serving the models that replaced it.
+pub fn opencode_gateway(provider: Option<&str>) -> &'static str {
+    match provider.map(str::trim) {
+        Some("go" | "opencode-go") => OPENCODE_GO_GATEWAY,
+        _ => OPENCODE_GATEWAY,
     }
 }
 
@@ -219,6 +253,7 @@ mod tests {
             model_tag: Some("gpt-4".into()),
             opencode_api_key: None,
             opencode_provider: None,
+            opencode: false,
         };
         assert!(config.base_url.as_deref().unwrap_or("").is_empty());
     }
@@ -231,10 +266,10 @@ mod tests {
             model_tag: Some("old-model".into()),
             opencode_api_key: Some("oc_key".into()),
             opencode_provider: Some("go".into()),
+            opencode: false,
         };
         assert_eq!(config.effective_api_key(), "oc_key");
-        assert_eq!(config.effective_base_url(), "https://opencode.ai/zen/go/v1");
-        assert_eq!(config.opencode_variant(), "go");
+        assert_eq!(config.effective_base_url(), OPENCODE_GO_GATEWAY);
     }
 
     #[test]
@@ -246,10 +281,11 @@ mod tests {
             model_tag: None,
             opencode_api_key: Some("oc_key".into()),
             opencode_provider: Some("zen".into()),
+            opencode: false,
         };
         assert_eq!(config.effective_api_key(), "oc_key");
-        assert_eq!(config.effective_base_url(), "https://opencode.ai/zen/v1");
-        assert_eq!(config.opencode_variant(), "zen");
+        // `zen` named a service that no longer exists.
+        assert_eq!(config.effective_base_url(), OPENCODE_GATEWAY);
     }
 
     #[test]
@@ -260,21 +296,82 @@ mod tests {
             model_tag: Some("old-model".into()),
             opencode_api_key: None,
             opencode_provider: None,
+            opencode: false,
         };
         assert_eq!(config.effective_api_key(), "old-key");
         assert_eq!(config.effective_base_url(), "https://old.example.com");
-        assert_eq!(config.opencode_variant(), "go");
+        assert!(!config.is_opencode());
     }
 
     #[test]
-    fn test_opencode_config_default_provider_is_go() {
+    fn the_v2_gateways_are_the_urls_opencode_serves() {
+        // Spelled out, not compared against the constants: a test that reads
+        // `effective_base_url() == OPENCODE_GATEWAY` passes whatever the
+        // constant says, including the retired `zen` paths it replaced.
+        assert_eq!(OPENCODE_GATEWAY, "https://opencode.ai/inference/openai/v1");
+        assert_eq!(
+            OPENCODE_GO_GATEWAY,
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+        assert_eq!(
+            opencode_gateway(None),
+            "https://opencode.ai/inference/openai/v1"
+        );
+        assert_eq!(
+            opencode_gateway(Some("opencode-go")),
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+        // A retired name is served, not refused.
+        assert_eq!(
+            opencode_gateway(Some("zen")),
+            "https://opencode.ai/inference/openai/v1"
+        );
+    }
+
+    #[test]
+    fn the_default_opencode_gateway_is_the_one_any_account_may_call() {
+        // Not the Go gateway: a subscription is what that one answers to, and
+        // defaulting there refuses every account that does not hold one.
         let config = RupiConfig {
             base_url: None,
             api_key: None,
             model_tag: None,
             opencode_api_key: Some("k".into()),
             opencode_provider: None,
+            opencode: false,
         };
-        assert_eq!(config.effective_base_url(), "https://opencode.ai/zen/go/v1");
+        assert_eq!(config.effective_base_url(), OPENCODE_GATEWAY);
+    }
+
+    #[test]
+    fn opencode_mode_needs_no_key_in_the_file() {
+        // Opencode v2 hands out no static key to paste. `"opencode": true` is
+        // the whole configuration, and the credential comes from opencode.
+        let path = scratch_config("opencode-true", r#"{"opencode":true}"#);
+        let config = RupiConfig::load_from(&path).expect("opencode mode needs no other field");
+        assert!(config.is_opencode());
+        assert_eq!(config.effective_api_key(), "");
+        assert_eq!(config.effective_base_url(), OPENCODE_GATEWAY);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_go_subscription_is_named_by_its_provider() {
+        for provider in ["go", "opencode-go", " go "] {
+            let config = RupiConfig {
+                base_url: None,
+                api_key: None,
+                model_tag: None,
+                opencode_api_key: None,
+                opencode_provider: Some(provider.into()),
+                opencode: true,
+            };
+            assert_eq!(
+                config.effective_base_url(),
+                OPENCODE_GO_GATEWAY,
+                "{}",
+                provider
+            );
+        }
     }
 }

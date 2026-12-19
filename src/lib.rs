@@ -9,6 +9,7 @@ pub mod error;
 pub mod goal;
 pub mod meter;
 pub mod modes;
+pub mod opencode_auth;
 pub mod opencode_models;
 pub mod output_parser;
 pub mod provider;

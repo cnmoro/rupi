@@ -142,27 +142,20 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
             if cli.list_opencode_models {
                 eprintln!("rupi: no config file found, but --list-opencode-models specified");
                 eprintln!(
-                    "rupi: create ~/.config/rupi.json with: {{\"opencode_api_key\": \"...\"}}"
+                    "rupi: create ~/.config/rupi.json with: {{\"opencode\": true}}, or sign in with `opencode auth login`"
                 );
-                // We still need the API key — try env var
+                // The key can still come from the environment or from opencode.
                 RupiConfig {
-                    base_url: None,
-                    api_key: None,
-                    model_tag: None,
                     opencode_api_key: std::env::var("OPENCODE_API_KEY").ok(),
                     opencode_provider: Some(cli.opencode_provider.clone()),
+                    opencode: true,
+                    ..Default::default()
                 }
             } else if cli.base_url.is_some() && cli.api_key.is_some() && cli.model.is_some() {
                 // Everything the config file would supply came from flags or the
                 // environment. Requiring the file anyway breaks embedders that
                 // run rupi with no writable HOME.
-                RupiConfig {
-                    base_url: None,
-                    api_key: None,
-                    model_tag: None,
-                    opencode_api_key: None,
-                    opencode_provider: None,
-                }
+                RupiConfig::default()
             } else {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
@@ -192,7 +185,7 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
     }
 
     // Resolve base_url, api_key, model — opencode config takes priority if set
-    let base_url = if file_config.opencode_api_key.is_some() {
+    let base_url = if file_config.is_opencode() {
         file_config.effective_base_url().to_string()
     } else if let Some(url) = cli.base_url.as_deref() {
         url.to_string()
@@ -200,18 +193,30 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
         file_config.base_url.as_deref().unwrap_or("").to_string()
     };
 
-    let api_key = if file_config.opencode_api_key.is_some() {
-        rupi::auth::resolve_api_key(file_config.effective_api_key())
+    let api_key = if file_config.is_opencode() {
+        // A key named here wins: it is the one the user chose. Otherwise take
+        // whatever account opencode itself is signed in to.
+        let named = rupi::auth::resolve_api_key(file_config.effective_api_key());
+        if named.is_empty() {
+            rupi::opencode_auth::resolve()
+                .map(|credential| credential.token)
+                .unwrap_or_default()
+        } else {
+            named
+        }
     } else if let Some(cli_key) = cli.api_key.as_deref() {
         rupi::auth::resolve_api_key(cli_key)
     } else {
         rupi::auth::resolve_api_key(file_config.api_key.as_deref().unwrap_or(""))
     };
 
-    let model = if file_config.opencode_api_key.is_some() {
+    let model = if file_config.is_opencode() {
+        // The catalog still lists models the gateway has stopped serving, and
+        // the old default is one of them: it answers 400 "Model is unavailable".
+        // `--list-opencode-models` names what the account can actually call.
         cli.model
             .as_deref()
-            .unwrap_or("deepseek-v4-flash")
+            .unwrap_or(rupi::config::OPENCODE_DEFAULT_MODEL)
             .to_string()
     } else if let Some(m) = cli.model.as_deref() {
         m.to_string()
@@ -220,7 +225,13 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
     };
 
     if api_key.is_empty() {
-        eprintln!("Error: Missing API key. Provide --api-key, set opencode_api_key in config, or set OPENCODE_API_KEY env var.");
+        if file_config.is_opencode() {
+            eprintln!(
+                "Error: no opencode credential. Run `opencode auth login`, or set opencode_api_key in config or OPENCODE_API_KEY in the environment."
+            );
+        } else {
+            eprintln!("Error: Missing API key. Provide --api-key, set api_key in config, or pass --api-key.");
+        }
         std::process::exit(1);
     }
 

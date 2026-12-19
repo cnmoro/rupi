@@ -891,6 +891,9 @@ mod opencode_tests {
     #[test]
     fn detects_opencode_hosts_only() {
         assert!(is_opencode_url("https://opencode.ai/zen/go/v1"));
+        // The v2 gateways, which the host test must keep covering.
+        assert!(is_opencode_url(crate::config::OPENCODE_GATEWAY));
+        assert!(is_opencode_url(crate::config::OPENCODE_GO_GATEWAY));
         assert!(is_opencode_url("https://api.opencode.ai/v1"));
         assert!(!is_opencode_url("http://127.0.0.1:8080/v1"));
         assert!(!is_opencode_url("https://evil-opencode.ai.example.com/v1"));
