@@ -241,6 +241,41 @@ A decision is accepted only from inside the round the driver opened. `N` must ma
 
 RPC has no goal command. A headless caller drives rounds itself — it owns the prompt loop already — or uses `set_loop`, which repeats one prompt until it is stopped. The goal tool the model calls to end a run is only wired to the two keyboard modes.
 
+### Subagents
+
+The `agent` tool starts other agents and waits for them. It takes a list of
+tasks, runs them at once, and returns every answer under its label.
+
+```json
+{"tasks": [
+  {"prompt": "review src/parser.rs for bounds errors, report findings only", "label": "parser"},
+  {"prompt": "review src/net.rs for timeouts, report findings only", "label": "net"}
+]}
+```
+
+Each subagent starts with an empty context and sees no part of the conversation,
+so every prompt must carry what it needs. It runs in the current directory with
+the same tools, write access included, so say plainly when it must only read.
+
+A subagent inherits the provider the parent resolved, passed through the
+environment. Without that it would re-read the config file and go somewhere
+else, or nowhere, and report only that a request failed.
+
+One call may start 8 subagents, and `--max-agents` (12 by default) bounds how
+many run at once. Past either the call is refused and says so, rather than
+queueing: a model that asked for a crowd needs to hear that it cannot have one.
+
+A subagent cannot start further subagents. This is enforced, not asked: a rupi
+started from inside a tool call is recognised by its parent process, whatever
+its command line says.
+
+A subagent that fails comes back with the reason in place of an answer. Exit
+zero with nothing on stdout is reported as no answer, never as agreement.
+
+This replaces writing `rupi -p '...' & ... & wait` into bash and reading output
+files back. That put task text through two layers of shell quoting and lost the
+exit status of any agent whose output file happened not to be empty.
+
 ### Rewind
 
 `/rewind` lists the prompts of this session, with the number of files each turn
