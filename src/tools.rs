@@ -4697,6 +4697,156 @@ pub fn set_agent_provider(base_url: &str, api_key: &str, model: &str) {
     }
 }
 
+/// What the `provider` field accepts, named for the model.
+///
+/// Built from the config file, so the agent is told the providers this machine
+/// actually has rather than a list it has to guess at.
+fn provider_choices() -> String {
+    let declared = named_providers();
+    if declared.is_empty() {
+        "Omit this: the config file declares no other provider, so every \
+         subagent runs on the one you are on."
+            .to_string()
+    } else {
+        format!(
+            "Which provider this subagent talks to. Omit, or say \"same\", for the one you are \
+             on. The config file also declares: {}. Name one only when the task calls for it.",
+            declared.keys().cloned().collect::<Vec<_>>().join(", ")
+        )
+    }
+}
+
+/// Providers a subagent may be named onto, beyond the parent's own.
+///
+/// Read from the config file once and held here, so the tool schema can list
+/// them and a task can name one. Empty when the config declares none, which is
+/// the ordinary case.
+static NAMED_PROVIDERS: std::sync::OnceLock<
+    std::collections::BTreeMap<String, (String, String, String)>,
+> = std::sync::OnceLock::new();
+
+/// A provider's endpoint, credential and default model, by name.
+type ProviderMap = std::collections::BTreeMap<String, (String, String, String)>;
+
+/// The providers a task may name, by name.
+pub fn named_providers() -> &'static ProviderMap {
+    NAMED_PROVIDERS.get_or_init(|| {
+        let mut resolved = std::collections::BTreeMap::new();
+        let Some(path) = crate::config::config_path() else {
+            return resolved;
+        };
+        if !path.exists() {
+            return resolved;
+        }
+        let config = match crate::config::RupiConfig::parse_unvalidated(&path) {
+            Ok(config) => config,
+            Err(reason) => {
+                // Said out loud: a declared provider that silently went missing
+                // looks exactly like one the agent spelled wrong.
+                eprintln!("rupi: {}", reason);
+                return resolved;
+            }
+        };
+        for (name, entry) in &config.providers {
+            // A built-in name takes its endpoint and credential from what this
+            // machine is signed in to, so the file need only say which it is.
+            let (base_url, api_key, model) = if entry.opencode {
+                let Some(credential) = crate::opencode_auth::resolve() else {
+                    continue;
+                };
+                (
+                    crate::config::opencode_gateway_named(None, credential.go).to_string(),
+                    credential.token,
+                    crate::config::OPENCODE_DEFAULT_MODEL.to_string(),
+                )
+            } else if entry.anthropic {
+                let key = entry
+                    .api_key
+                    .as_deref()
+                    .map(crate::auth::resolve_api_key)
+                    .filter(|key| !key.is_empty())
+                    .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+                    .unwrap_or_default();
+                if key.is_empty() {
+                    continue;
+                }
+                (
+                    entry.base_url.clone().unwrap_or_else(|| {
+                        crate::provider::anthropic::DEFAULT_BASE_URL.to_string()
+                    }),
+                    key,
+                    crate::config::ANTHROPIC_DEFAULT_MODEL.to_string(),
+                )
+            } else {
+                let Some(base_url) = entry.base_url.clone() else {
+                    continue;
+                };
+                (
+                    base_url,
+                    entry
+                        .api_key
+                        .as_deref()
+                        .map(crate::auth::resolve_api_key)
+                        .unwrap_or_default(),
+                    String::new(),
+                )
+            };
+            let model = entry.model.clone().unwrap_or(model);
+            resolved.insert(name.clone(), (base_url, api_key, model));
+        }
+        resolved
+    })
+}
+
+/// The base URL, key and model a subagent should use.
+///
+/// `None` or "same" means the parent's own, which is the common case. Any other
+/// name must be declared in the config file, so the agent names a provider and
+/// never handles a credential: a key the model could write into a task is a key
+/// it could also write into a file or a request.
+fn resolve_agent_provider(
+    named: Option<&str>,
+    model: Option<&str>,
+) -> Result<(String, String, String), String> {
+    let name = named.map(str::trim).unwrap_or("same");
+    let (base_url, api_key, default_model) = if name.is_empty() || name == "same" {
+        AGENT_PROVIDER
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .ok_or_else(|| "this agent knows no provider to pass on".to_string())?
+    } else {
+        let declared = named_providers();
+        declared.get(name).cloned().ok_or_else(|| {
+            if declared.is_empty() {
+                format!(
+                    "no provider is named {:?}. The config file declares none, so a subagent can \
+                     only run on the provider this agent is on.",
+                    name
+                )
+            } else {
+                format!(
+                    "no provider is named {:?}. The config file declares: {}.",
+                    name,
+                    declared.keys().cloned().collect::<Vec<_>>().join(", ")
+                )
+            }
+        })?
+    };
+    let model = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .unwrap_or(default_model);
+    if model.is_empty() {
+        return Err(format!(
+            "provider {:?} names no model, and the task names none either.",
+            name
+        ));
+    }
+    Ok((base_url, api_key, model))
+}
+
 /// Subagents one call may start.
 pub fn agent_max_per_call() -> usize {
     AGENT_MAX_PER_CALL
@@ -4712,7 +4862,9 @@ fn agent_tool() -> ToolDef {
                       your context. Doing the work yourself is cheaper when the steps depend on \
                       each other. A subagent sees no part of this conversation, so each prompt \
                       must carry everything it needs: what to do, which paths, and what to \
-                      report. A subagent cannot start further subagents.",
+                      report. A subagent cannot start further subagents. Each task may name \
+                      its own provider and model, so part of the work can run somewhere other \
+                      than where you are running.",
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
@@ -4729,6 +4881,14 @@ fn agent_tool() -> ToolDef {
                             "label": {
                                 "type": "string",
                                 "description": "A short name for this one, used to label its answer."
+                            },
+                            "provider": {
+                                "type": "string",
+                                "description": provider_choices()
+                            },
+                            "model": {
+                                "type": "string",
+                                "description": "Model for this subagent. Omit for the provider's own default. A model the chosen provider does not serve is refused by that provider."
                             }
                         },
                         "required": ["prompt"]
@@ -4836,14 +4996,19 @@ fn execute_agent(args: &Value) -> String {
             .arg("-p")
             .arg(prompt)
             .env(SUBAGENT_VAR, new_exec_id());
-        // The same provider the parent is using, so a subagent is not quietly
-        // routed somewhere else by a config file.
-        if let Ok(slot) = AGENT_PROVIDER.read() {
-            if let Some((base_url, api_key, model)) = slot.as_ref() {
+        // The provider this task asked for, or the parent's own. A subagent is
+        // never left to re-read the config file and go somewhere else.
+        let named = task.get("provider").and_then(|p| p.as_str());
+        match resolve_agent_provider(named, task.get("model").and_then(|m| m.as_str())) {
+            Ok((base_url, api_key, model)) => {
                 command
                     .env("RUPI_BASE_URL", base_url)
                     .env("RUPI_API_KEY", api_key)
                     .env("RUPI_MODEL", model);
+            }
+            Err(reason) => {
+                running.push((label, Err(reason)));
+                continue;
             }
         }
         let spawned = command

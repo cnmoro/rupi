@@ -142,6 +142,13 @@ pub struct Cli {
     #[arg(long)]
     pub list_opencode_models: bool,
 
+    /// Speak Anthropic's own Messages API, not an OpenAI-compatible one.
+    ///
+    /// Implied by a base URL on api.anthropic.com. Name it when a proxy of your
+    /// own speaks the native protocol on another host.
+    #[arg(long)]
+    pub anthropic: bool,
+
     /// Ask the configured provider which models it serves, and print them.
     ///
     /// Works for any OpenAI-compatible provider, because `GET {base_url}/models`
