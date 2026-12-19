@@ -171,7 +171,7 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
                 // The key can still come from the environment or from opencode.
                 RupiConfig {
                     opencode_api_key: std::env::var("OPENCODE_API_KEY").ok(),
-                    opencode_provider: Some(cli.opencode_provider.clone()),
+                    opencode_provider: cli.opencode_provider.clone(),
                     opencode: true,
                     ..Default::default()
                 }
@@ -190,14 +190,14 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
     // Handle --list-opencode-models early, for the same reason as the session list:
     // a prompt names work to do, and a listing is not that work.
     if cli.list_opencode_models && cli.prompt.is_none() {
-        let provider_id = match file_config
-            .opencode_provider
-            .as_deref()
-            .unwrap_or(&cli.opencode_provider)
-        {
-            "zen" => "opencode",
-            _ => "opencode-go",
-        };
+        // The same normalisation the gateway uses, so the list cannot name
+        // models the gateway would refuse.
+        let provider_id = rupi::config::opencode_provider_id(
+            cli.opencode_provider
+                .as_deref()
+                .or(file_config.opencode_provider.as_deref()),
+            rupi::opencode_auth::signed_in_go(),
+        );
         let models =
             rupi::opencode_models::fetch_opencode_models(provider_id).unwrap_or_else(|e| {
                 eprintln!("Error fetching opencode models: {}", e);
@@ -208,9 +208,36 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
         return;
     }
 
+    // In opencode mode the credential decides which gateway serves it, so it is
+    // resolved before the base URL and not after.
+    let opencode_credential = if file_config.is_opencode() {
+        // A key named here wins: it is the one the user chose. Otherwise take
+        // whatever account rupi or opencode is signed in to.
+        let named = rupi::auth::resolve_api_key(file_config.effective_api_key());
+        if named.is_empty() {
+            rupi::opencode_auth::resolve()
+        } else {
+            Some(rupi::opencode_auth::Credential {
+                token: named,
+                expires_ms: None,
+                // A key named by hand says nothing about the subscription, so
+                // the gateway below falls back to the ordinary one.
+                go: None,
+            })
+        }
+    } else {
+        None
+    };
+
     // Resolve base_url, api_key, model — opencode config takes priority if set
     let base_url = if file_config.is_opencode() {
-        file_config.effective_base_url().to_string()
+        rupi::config::opencode_gateway_named(
+            cli.opencode_provider
+                .as_deref()
+                .or(file_config.opencode_provider.as_deref()),
+            opencode_credential.as_ref().and_then(|c| c.go),
+        )
+        .to_string()
     } else if let Some(url) = cli.base_url.as_deref() {
         url.to_string()
     } else {
@@ -218,16 +245,9 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
     };
 
     let api_key = if file_config.is_opencode() {
-        // A key named here wins: it is the one the user chose. Otherwise take
-        // whatever account opencode itself is signed in to.
-        let named = rupi::auth::resolve_api_key(file_config.effective_api_key());
-        if named.is_empty() {
-            rupi::opencode_auth::resolve()
-                .map(|credential| credential.token)
-                .unwrap_or_default()
-        } else {
-            named
-        }
+        opencode_credential
+            .map(|credential| credential.token)
+            .unwrap_or_default()
     } else if let Some(cli_key) = cli.api_key.as_deref() {
         rupi::auth::resolve_api_key(cli_key)
     } else {

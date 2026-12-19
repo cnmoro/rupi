@@ -70,12 +70,22 @@ An explicit key still works, for a key issued in the OpenCode Console:
 `OPENCODE_API_KEY` in the environment works too, and a key named anywhere wins
 over the signed-in account.
 
-Two gateways, both OpenAI-compatible:
+Two gateways, both OpenAI-compatible, **billed to different places**:
 
-- **Opencode** (default) — `https://opencode.ai/inference/openai/v1`. Any account
-  may call it. Free models carry a `-free` suffix and a usage limit.
-- **Opencode Go** (`"opencode_provider": "opencode-go"`) — `https://opencode.ai/inference/go/openai/v1`,
-  for an OpenCode Go subscription.
+- **Opencode Go** — `https://opencode.ai/inference/go/openai/v1`. Billed to an
+  OpenCode Go subscription.
+- **Opencode** — `https://opencode.ai/inference/openai/v1`. Billed to the account
+  balance, and answers `402` when that balance is empty. Free models carry a
+  `-free` suffix and a usage limit.
+
+Which one serves an account is the account's business, not a preference, so rupi
+asks the Console at sign-in and sends requests to the one that will bill them.
+`--opencode-status` says which. Name `--opencode-provider opencode` or
+`opencode-go` to override, and `--list-opencode-models` follows the same choice
+so the list cannot name models the gateway refuses.
+
+A subscription starts and ends without the token changing, so rupi asks again
+when it renews the token and whenever you run `--opencode-status`.
 
 The older `zen` URLs are retired. A config that still names `"opencode_provider":
 "zen"` is served by the ordinary gateway instead of being refused.
@@ -84,8 +94,8 @@ For opencode.ai endpoints rupi sends a `rupi/<version>` User-Agent and an
 `x-opencode-session` header (one stable id per run; set `RUPI_SESSION_ID` to
 choose it), which the Go plan requires.
 
-Default model is `deepseek-v4.1-flash-free`. Override with `--model` or set
-`model_tag` in config.
+Default model is `deepseek-v4.1-flash`, which both gateways serve. Override with
+`--model` or set `model_tag` in config.
 
 List available models with:
 

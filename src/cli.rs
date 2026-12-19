@@ -142,9 +142,10 @@ pub struct Cli {
     #[arg(long)]
     pub list_opencode_models: bool,
 
-    /// Opencode provider: "opencode" (default) or "opencode-go" for a Go subscription
-    #[arg(long, default_value = "opencode")]
-    pub opencode_provider: String,
+    /// Opencode provider: "opencode" or "opencode-go". Default: whichever the
+    /// signed-in account is entitled to.
+    #[arg(long)]
+    pub opencode_provider: Option<String>,
 
     /// Sign in to an opencode account: prints a URL to open, then waits
     #[arg(long)]

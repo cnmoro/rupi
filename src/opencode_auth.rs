@@ -44,6 +44,17 @@ pub struct Credential {
     /// Milliseconds since the epoch, for an OAuth credential. A static key
     /// carries no expiry, and the server is the only thing that knows.
     pub expires_ms: Option<u64>,
+    /// Whether the Console lists an OpenCode Go subscription for this account.
+    ///
+    /// The two gateways bill different places. `/inference/go/openai/v1` bills
+    /// the subscription; `/inference/openai/v1` bills the account balance, and
+    /// answers 402 when that balance is empty. A Go subscriber sent to the
+    /// second one is refused for a model the first one would have served, so
+    /// which gateway to use is not a preference, it is the account's.
+    ///
+    /// `None` means rupi did not ask, which is the case for a borrowed
+    /// credential and for a static key.
+    pub go: Option<bool>,
 }
 
 impl Credential {
@@ -185,6 +196,7 @@ impl StoredValue {
         Some(Credential {
             token,
             expires_ms: self.expires,
+            go: None,
         })
     }
 }
@@ -216,6 +228,9 @@ pub struct Account {
     pub server: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_id: Option<String>,
+    /// Whether the Console listed an OpenCode Go subscription at sign-in.
+    #[serde(default)]
+    pub go: bool,
 }
 
 fn default_server() -> String {
@@ -331,7 +346,8 @@ pub fn login(server: &str) -> Result<Account, String> {
             .json()
             .map_err(|e| format!("the sign-in answer was not understood: {}", e))?;
         match token_outcome(token, server)? {
-            Poll::Done(account) => {
+            Poll::Done(mut account) => {
+                account.go = has_go_subscription(&account.server, &account.access);
                 save(&account)?;
                 return Ok(*account);
             }
@@ -339,6 +355,36 @@ pub fn login(server: &str) -> Result<Account, String> {
             Poll::SlowDown => wait += std::time::Duration::from_secs(5),
         }
     }
+}
+
+/// The provider the Console names for an OpenCode Go subscription.
+const GO_PROVIDER: &str = "opencode-go";
+
+#[derive(serde::Deserialize)]
+struct ConsoleConfig {
+    #[serde(default)]
+    providers: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// Whether the Console lists an OpenCode Go subscription for this token.
+///
+/// The account, not the user, decides which gateway serves it, and only the
+/// Console knows. A failed ask answers `false`: the ordinary gateway refuses
+/// with a message that names the subscription, while the Go gateway refuses
+/// every model for an account without one.
+pub fn has_go_subscription(server: &str, access: &str) -> bool {
+    let Ok(http) = client() else { return false };
+    let Ok(response) = http
+        .get(format!("{}/api/v2/config", server.trim_end_matches('/')))
+        .bearer_auth(access)
+        .send()
+    else {
+        return false;
+    };
+    response
+        .json::<ConsoleConfig>()
+        .map(|config| config.providers.contains_key(GO_PROVIDER))
+        .unwrap_or(false)
 }
 
 /// What one poll of the device endpoint means.
@@ -360,6 +406,8 @@ fn token_outcome(token: TokenResponse, server: &str) -> Result<Poll, String> {
             expires: now_ms() + token.expires_in.unwrap_or(0) * 1000,
             server: server.to_string(),
             org_id: token.org_id,
+            // Asked for separately, once there is a token to ask with.
+            go: false,
         })));
     }
     match token.error.as_deref() {
@@ -402,12 +450,17 @@ pub fn refresh(account: &Account) -> Result<Account, String> {
     let (Some(access), Some(refresh_token)) = (token.access_token, token.refresh_token) else {
         return Err("the refresh answer carried no token".into());
     };
+    let access_for_plan = access.clone();
     let renewed = Account {
         access,
         refresh: refresh_token,
         expires: now_ms() + token.expires_in.unwrap_or(0) * 1000,
         server: account.server.clone(),
         org_id: token.org_id.or_else(|| account.org_id.clone()),
+        // A subscription starts and ends without the token changing, so this
+        // is the moment to ask again: a renewal happens on the same schedule
+        // the subscription is billed on.
+        go: has_go_subscription(&account.server, &access_for_plan),
     };
     save(&renewed)?;
     Ok(renewed)
@@ -499,13 +552,33 @@ fn from_own_store() -> Option<Credential> {
     Some(Credential {
         token: account.access,
         expires_ms: Some(account.expires),
+        go: Some(account.go),
     })
+}
+
+/// Whether the account rupi signed in to holds a Go subscription.
+///
+/// `None` when rupi is not signed in: nothing is known, rather than known to be
+/// false, and the caller falls back to the ordinary provider.
+pub fn signed_in_go() -> Option<bool> {
+    read_stored().map(|account| account.go)
 }
 
 /// Print what rupi is signed in to.
 pub fn status() {
     match read_stored() {
-        Some(account) => {
+        Some(mut account) => {
+            // Ask again rather than trust the file: a subscription starts and
+            // ends without the token changing, and a stale answer sends every
+            // request to the gateway that will not bill it. A file written
+            // before this was recorded reads as no subscription.
+            let asked = has_go_subscription(&account.server, &account.access);
+            if asked != account.go {
+                account.go = asked;
+                if let Err(e) = save(&account) {
+                    eprintln!("rupi: could not record the plan ({})", e);
+                }
+            }
             let left = account.expires.saturating_sub(now_ms()) / 1000;
             println!("signed in to {}", account.server);
             if let Some(org) = &account.org_id {
@@ -515,6 +588,18 @@ pub fn status() {
                 "  access token valid for {} hours ({} minutes)",
                 left / 3600,
                 left / 60
+            );
+            println!(
+                "  plan: {}",
+                if account.go {
+                    "OpenCode Go (billed to the subscription)"
+                } else {
+                    "default (billed to the account balance)"
+                }
+            );
+            println!(
+                "  gateway: {}",
+                crate::config::opencode_gateway_for(&account)
             );
             println!("  stored in {}", display_path());
         }
@@ -676,9 +761,11 @@ mod tests {
             expires: 1_700_000_000_000,
             server: DEFAULT_SERVER.into(),
             org_id: Some("org_1".into()),
+            go: true,
         };
         let json = serde_json::to_string(&account).unwrap();
         let read: Account = serde_json::from_str(&json).unwrap();
+        assert!(read.go);
         assert_eq!(read.access, account.access);
         assert_eq!(read.expires, account.expires);
         assert_eq!(read.server, account.server);
@@ -688,6 +775,9 @@ mod tests {
             serde_json::from_str(r#"{"access":"at","refresh":"rt","expires":1}"#).unwrap();
         assert_eq!(older.server, DEFAULT_SERVER);
         assert_eq!(older.org_id, None);
+        // A file written before the plan was recorded reads as no
+        // subscription, and `--opencode-status` asks again and corrects it.
+        assert!(!older.go);
     }
 
     #[test]
@@ -768,6 +858,7 @@ mod tests {
         let oauth = Credential {
             token: "at".into(),
             expires_ms: Some(1_000),
+            go: None,
         };
         assert!(!oauth.expired_at(999));
         // The boundary counts as expired: a token that runs out this instant is
@@ -779,6 +870,7 @@ mod tests {
         let key = Credential {
             token: "sk".into(),
             expires_ms: None,
+            go: None,
         };
         assert!(!key.expired_at(u64::MAX));
     }
