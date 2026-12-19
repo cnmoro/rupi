@@ -993,6 +993,20 @@ recoverable. Re-run the command if you need it.]",
         self.messages.read().await.clone()
     }
 
+    /// Drop the conversation back to `keep` messages.
+    ///
+    /// Used by a rewind, which is the only thing that should shorten a history:
+    /// everything else appends. Returns how many messages went.
+    pub async fn rewind_messages(&self, keep: usize) -> usize {
+        let mut messages = self.messages.write().await;
+        if keep >= messages.len() {
+            return 0;
+        }
+        let dropped = messages.len() - keep;
+        messages.truncate(keep);
+        dropped
+    }
+
     /// Answer a question about this conversation without joining it.
     ///
     /// The point of a side question is that it costs the conversation nothing:

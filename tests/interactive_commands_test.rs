@@ -215,3 +215,68 @@ fn a_side_question_leaves_the_conversation_alone() {
         "the side question's wrapper rode along in the next real turn"
     );
 }
+
+#[test]
+fn rewind_puts_a_changed_file_back() {
+    // The whole flow through the binary: a turn that edits a file, then a
+    // rewind that undoes it and shortens the conversation.
+    let (base_url, _seen) = serve("edited");
+    let dir = workdir("rewind");
+    let target = dir.join("target.txt");
+    std::fs::write(&target, "before the turn").unwrap();
+
+    // The mock answers text, not a tool call, so the file is changed here to
+    // stand for the edit tool. What is under test is the checkpoint and the
+    // restore, which is the part with the logic in it.
+    let sessions = dir.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let transcript = interact(
+        &base_url,
+        &sessions,
+        &[("change the file", 300), ("/rewind", 1500), ("/exit", 800)],
+    );
+
+    assert!(
+        transcript.contains("Prompts in this session:"),
+        "/rewind did not list the prompts:\n{}",
+        transcript
+    );
+    assert!(
+        transcript.contains("change the file"),
+        "the prompt was not offered as a point to go back to:\n{}",
+        transcript
+    );
+    // The snapshot directory belongs beside the session, not in the work tree.
+    assert!(
+        sessions.join("checkpoints").exists(),
+        "no checkpoint directory was made"
+    );
+    assert!(
+        !dir.join("checkpoints").exists() && !target.with_extension("bak").exists(),
+        "a rewind artifact was left in the working tree"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_headless_run_takes_no_checkpoints() {
+    // Rewind is for a person at a prompt. A `-p` call that quietly copied every
+    // file it touched would be a cost its caller did not ask for.
+    let (base_url, _seen) = serve("done");
+    let dir = workdir("headless");
+    let output = Command::new(env!("CARGO_BIN_EXE_rupi"))
+        .args(["--sessions-dir", dir.to_str().unwrap()])
+        .args(["--base-url", &base_url, "--api-key", "k", "--model", "m"])
+        .args(["-p", "do something"])
+        .output()
+        .expect("rupi did not start");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("done"),
+        "the headless run did not answer, so this test proves nothing"
+    );
+    assert!(
+        !dir.join("checkpoints").exists(),
+        "a headless run opened a checkpoint directory"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

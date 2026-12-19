@@ -214,7 +214,7 @@ A REPL for a person at a keyboard. It runs the same engine as RPC mode, so it is
 - **Press Enter** → queues as **follow-up**: the message is saved and processed after the current response finishes.
 - **`/steer <message>`** → **interrupts immediately**: the agent receives your message right away and pivots.
 
-Commands: `/goal <desc>`, `/models`, `/thinking`, `/btw <question>`, `/model <name>`, `/compact`, `/steer <message>`, `/loop <prompt>`, `/stop`, `/session`. With `--disable-yolo`, typing while the agent works is unavailable: the approval prompt needs the terminal, and two readers on one terminal means the prompt never receives your answer. Exit with `Ctrl+D`, `/exit`, `/quit`, or `exit`. Use `/session` to show the current session ID.
+Commands: `/goal <desc>`, `/models`, `/thinking`, `/btw <question>`, `/rewind`, `/model <name>`, `/compact`, `/steer <message>`, `/loop <prompt>`, `/stop`, `/session`. With `--disable-yolo`, typing while the agent works is unavailable: the approval prompt needs the terminal, and two readers on one terminal means the prompt never receives your answer. Exit with `Ctrl+D`, `/exit`, `/quit`, or `exit`. Use `/session` to show the current session ID.
 
 ### Loop mode — `set_loop` over RPC, `/loop <prompt>` interactively
 
@@ -240,6 +240,30 @@ A decision is accepted only from inside the round the driver opened. `N` must ma
 `/goal` with no argument shows the objective and its status.
 
 RPC has no goal command. A headless caller drives rounds itself — it owns the prompt loop already — or uses `set_loop`, which repeats one prompt until it is stopped. The goal tool the model calls to end a run is only wired to the two keyboard modes.
+
+### Rewind
+
+`/rewind` lists the prompts of this session, with the number of files each turn
+changed. `/rewind <n>` puts the files and the conversation back to where that
+prompt found them. `/rewind <n> code` restores the files only, and
+`/rewind <n> chat` the conversation only.
+
+Interactive only. A headless run has nobody to choose, and a `-p` call that
+quietly copied every file it touched would be a cost its caller did not ask for.
+
+What it reaches, and what it does not:
+
+- Files the agent changed with `edit` or `write`. The content kept is the one
+  from before the first change of that turn.
+- A file the turn created is removed again.
+- Going back to prompt `n` undoes every turn from `n` onward, not just that one.
+- A path that is a symlink or a hard link is skipped and named, because writing
+  through either reaches a file the agent never touched.
+- **A file that only a bash command changed is not tracked.** Use git for those.
+
+Snapshots live beside the session, never in the working tree, and the last 100
+checkpoints are kept. This is for quick recovery inside a session, not version
+history.
 
 ### Side questions
 
