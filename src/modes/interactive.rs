@@ -5,6 +5,34 @@ use crate::agent::session::AgentSession;
 use crate::modes::stdin::{read_line_edited, spawn_streaming_reader, CANCEL_LOOP_SIG, EOF_SIG};
 use crate::rpc::types::{AgentEvent, AgentMessage, AssistantMessageEvent, MessageContent};
 
+/// Side questions asked in this run, newest last.
+///
+/// Held here and nowhere else, on purpose. A side question that reached the
+/// session history would stop being one: the next real turn would carry it, and
+/// the agent would treat an aside as part of the work. Keeping them in the mode
+/// that prints them also means they vanish with the process, which is the right
+/// lifetime for something that was never part of the conversation.
+static ASIDES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// How many to keep. Enough to look back over a working session, bounded so a
+/// long one cannot grow without limit.
+const ASIDES_KEPT: usize = 20;
+
+fn remember_aside(question: String, answer: String) {
+    if let Ok(mut list) = ASIDES.lock() {
+        list.push((question, answer));
+        let extra = list.len().saturating_sub(ASIDES_KEPT);
+        if extra > 0 {
+            list.drain(..extra);
+        }
+    }
+}
+
+/// The side questions this run has answered, oldest first.
+fn asides() -> Vec<(String, String)> {
+    ASIDES.lock().map(|list| list.clone()).unwrap_or_default()
+}
+
 /// Run the interactive REPL mode with concurrent stdin + event reading.
 /// While the agent generates output, the prompt stays active for steer/follow-up.
 pub async fn run_interactive(session: Arc<AgentSession>) {
@@ -236,6 +264,51 @@ async fn handle_command(session: &Arc<AgentSession>, line: &str) -> CommandActio
                 stdout(),
                 "Off leaves the field out of the request, which is what a model that does not reason expects."
             );
+        }
+        let _ = stdout().flush();
+        return CommandAction::Continue;
+    }
+
+    // A question asked beside the work. It reads the conversation, calls no
+    // tool, and leaves no message behind, so the next real turn sends the
+    // prefix it would have sent anyway.
+    if line == "/btw" || line.starts_with("/btw ") {
+        let question = line.strip_prefix("/btw").unwrap_or("").trim().to_string();
+        if question.is_empty() {
+            // No question: show what was already asked, which is the only record
+            // of it anywhere.
+            let earlier = asides();
+            match earlier.last() {
+                Some((last_question, last_answer)) => {
+                    for (q, _) in earlier.iter().rev().skip(1).take(4).rev() {
+                        let _ = writeln!(stdout(), "  (earlier) {}", q);
+                    }
+                    let _ = writeln!(stdout(), "\n/btw {}\n{}", last_question, last_answer);
+                    if earlier.len() > 5 {
+                        let _ = writeln!(stdout(), "\n{} older, not shown.", earlier.len() - 5);
+                    }
+                }
+                None => {
+                    let _ = writeln!(
+                        stdout(),
+                        "Usage: /btw <question>\nAsks about this session without adding to it. No tools: it answers from what is already here."
+                    );
+                }
+            }
+            let _ = stdout().flush();
+            return CommandAction::Continue;
+        }
+        let _ = writeln!(stdout(), "(asking beside the work, no tools)");
+        let _ = stdout().flush();
+        match session.side_question(&question).await {
+            Ok(answer) => {
+                let answer = answer.trim().to_string();
+                let _ = writeln!(stdout(), "{}", answer);
+                remember_aside(question, answer);
+            }
+            Err(e) => {
+                let _ = writeln!(stdout(), "The side question failed: {}", e);
+            }
         }
         let _ = stdout().flush();
         return CommandAction::Continue;

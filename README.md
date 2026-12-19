@@ -214,7 +214,7 @@ A REPL for a person at a keyboard. It runs the same engine as RPC mode, so it is
 - **Press Enter** → queues as **follow-up**: the message is saved and processed after the current response finishes.
 - **`/steer <message>`** → **interrupts immediately**: the agent receives your message right away and pivots.
 
-Commands: `/goal <desc>`, `/models`, `/thinking`, `/model <name>`, `/compact`, `/steer <message>`, `/loop <prompt>`, `/stop`, `/session`. With `--disable-yolo`, typing while the agent works is unavailable: the approval prompt needs the terminal, and two readers on one terminal means the prompt never receives your answer. Exit with `Ctrl+D`, `/exit`, `/quit`, or `exit`. Use `/session` to show the current session ID.
+Commands: `/goal <desc>`, `/models`, `/thinking`, `/btw <question>`, `/model <name>`, `/compact`, `/steer <message>`, `/loop <prompt>`, `/stop`, `/session`. With `--disable-yolo`, typing while the agent works is unavailable: the approval prompt needs the terminal, and two readers on one terminal means the prompt never receives your answer. Exit with `Ctrl+D`, `/exit`, `/quit`, or `exit`. Use `/session` to show the current session ID.
 
 ### Loop mode — `set_loop` over RPC, `/loop <prompt>` interactively
 
@@ -240,6 +240,25 @@ A decision is accepted only from inside the round the driver opened. `N` must ma
 `/goal` with no argument shows the objective and its status.
 
 RPC has no goal command. A headless caller drives rounds itself — it owns the prompt loop already — or uses `set_loop`, which repeats one prompt until it is stopped. The goal tool the model calls to end a run is only wired to the two keyboard modes.
+
+### Side questions
+
+`/btw <question>` asks about the session without adding to it. It reads the
+conversation, calls no tool, answers once, and leaves no message behind, so the
+next real turn sends the prefix it would have sent anyway. Asking one does not
+change what the agent is working on.
+
+It is interactive only. A headless run has no one to ask.
+
+No tools, deliberately: a side question answers from what is already in context.
+Work that must go and find something out is a prompt, or a subagent. The call
+reuses the conversation's own prefix, so it is cheap while the provider's cache
+is warm.
+
+`/btw` with no question reprints the last answer, with the questions before it
+listed above. Those are held in memory for the life of the process and nowhere
+else, which is the right lifetime for something that was never part of the
+conversation.
 
 ### Models and reasoning
 
