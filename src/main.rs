@@ -119,6 +119,30 @@ sweep stopped there. The count above is not the whole store."
         return;
     }
 
+    // Signing in needs no config file and no model: it is what a first run does
+    // before there is anything to configure.
+    if cli.opencode_login {
+        match rupi::opencode_auth::login(&cli.opencode_server) {
+            Ok(_) => println!("rupi: signed in to opencode."),
+            Err(e) => {
+                eprintln!("rupi: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if cli.opencode_logout {
+        if let Err(e) = rupi::opencode_auth::logout() {
+            eprintln!("rupi: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli.opencode_status {
+        rupi::opencode_auth::status();
+        return;
+    }
+
     // The bound on a chain of agents. Advisory text in a prompt is not a limit, and
     // a model that loops on starting agents would otherwise fan out until the
     // machine gave up.
