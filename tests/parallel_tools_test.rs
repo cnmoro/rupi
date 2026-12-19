@@ -57,6 +57,7 @@ impl ChatProvider for ScriptedProvider {
         &self,
         _model: &str,
         _messages: &[Message],
+        _reasoning_effort: Option<&str>,
         _signal: tokio::sync::watch::Receiver<bool>,
     ) -> Result<mpsc::Receiver<StreamEvent>, rupi::error::AgentError> {
         let turn = {

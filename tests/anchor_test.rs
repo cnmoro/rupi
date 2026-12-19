@@ -136,6 +136,7 @@ impl ChatProvider for MockProvider {
         &self,
         _model: &str,
         messages: &[Message],
+        _reasoning_effort: Option<&str>,
         _signal: tokio::sync::watch::Receiver<bool>,
     ) -> Result<mpsc::Receiver<StreamEvent>, AgentError> {
         self.stream_requests.lock().unwrap().push(messages.to_vec());

@@ -1,5 +1,28 @@
 use std::sync::Arc;
 
+/// The thinking level a new session starts at, set once from the command line.
+///
+/// Process-wide because the flag is: a session's own level is still its own, and
+/// `/thinking` changes that one without touching this. "off" means the request
+/// carries no reasoning field at all.
+static DEFAULT_THINKING: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Set the level new sessions start at. Called once, before any session exists.
+pub fn set_default_thinking_level(level: &str) {
+    if let Ok(mut slot) = DEFAULT_THINKING.write() {
+        *slot = Some(level.to_string());
+    }
+}
+
+/// The level a new session starts at.
+pub fn default_thinking_level() -> String {
+    DEFAULT_THINKING
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .unwrap_or_else(|| "off".to_string())
+}
+
 pub type ApprovalFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 use tokio::sync::mpsc;
 use tokio::sync::{watch, Mutex, RwLock};
@@ -745,7 +768,7 @@ impl AgentSession {
             abort_signal: Mutex::new(None),
             abort_requested: Mutex::new(false),
             empty_response_retries: Mutex::new(0),
-            thinking_level: RwLock::new("off".to_string()),
+            thinking_level: RwLock::new(default_thinking_level()),
             auto_compaction_enabled: RwLock::new(true),
             recent_tool_calls: RwLock::new(Vec::new()),
             consecutive_quality_issues: RwLock::new(0),
@@ -968,6 +991,11 @@ recoverable. Re-run the command if you need it.]",
 
     pub async fn messages(&self) -> Vec<Message> {
         self.messages.read().await.clone()
+    }
+
+    /// The models the provider in use says it serves.
+    pub async fn available_models(&self) -> Result<Vec<String>, crate::error::AgentError> {
+        self.provider.list_models().await
     }
 
     pub async fn thinking_level(&self) -> String {
@@ -1611,6 +1639,12 @@ recoverable. Re-run the command if you need it.]",
             drop(msgs_guard);
 
             let current_model = self.model();
+            // Off means the field is left out of the request entirely, so a
+            // session that never asks for reasoning sends what it always sent.
+            let thinking_effort = match self.thinking_level().await.as_str() {
+                "off" => None,
+                level => Some(level.to_string()),
+            };
 
             // Retry loop with exponential backoff
             let mut last_error = None;
@@ -1618,7 +1652,12 @@ recoverable. Re-run the command if you need it.]",
             for attempt in 0..3 {
                 let stream_result = self
                     .provider
-                    .stream_chat(&current_model, &messages_for_api, abort_rx.clone())
+                    .stream_chat(
+                        &current_model,
+                        &messages_for_api,
+                        thinking_effort.as_deref(),
+                        abort_rx.clone(),
+                    )
                     .await;
 
                 match stream_result {

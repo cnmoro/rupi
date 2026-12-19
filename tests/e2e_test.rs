@@ -115,6 +115,7 @@ async fn e2e_test_api_reachable() {
                 "user",
                 "Reply with exactly: Olá 🌍",
             )],
+            None,
             signal,
         ),
     )

@@ -142,6 +142,20 @@ pub struct Cli {
     #[arg(long)]
     pub list_opencode_models: bool,
 
+    /// Ask the configured provider which models it serves, and print them.
+    ///
+    /// Works for any OpenAI-compatible provider, because `GET {base_url}/models`
+    /// is the one listing they all agree on.
+    #[arg(long)]
+    pub list_models: bool,
+
+    /// How hard a reasoning model must think: off, low, medium or high.
+    ///
+    /// Off is the default and sends no such field, so a model that does not
+    /// reason receives the request it received before this flag existed.
+    #[arg(long, value_parser = ["off", "low", "medium", "high"])]
+    pub thinking: Option<String>,
+
     /// Opencode provider: "opencode" or "opencode-go". Default: whichever the
     /// signed-in account is entitled to.
     #[arg(long)]

@@ -118,6 +118,7 @@ impl ChatProvider for RecordingProvider {
         &self,
         _model: &str,
         messages: &[Message],
+        _reasoning_effort: Option<&str>,
         _signal: tokio::sync::watch::Receiver<bool>,
     ) -> Result<mpsc::Receiver<StreamEvent>, rupi::error::AgentError> {
         let request_number = {

@@ -33,6 +33,14 @@ struct ChatRequest {
     tools: Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<serde_json::Value>,
+    /// How hard a reasoning model must think, in OpenAI's spelling.
+    ///
+    /// Left out entirely unless the session asks for a level, because a server
+    /// that rejects unknown fields answers 400 to the whole request. Off is the
+    /// default, so a user who does not ask for reasoning sends exactly the bytes
+    /// that worked before this field existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -415,6 +423,7 @@ impl ChatProvider for OpenAIProvider {
         &self,
         model: &str,
         messages: &[Message],
+        reasoning_effort: Option<&str>,
         mut signal: watch::Receiver<bool>,
     ) -> Result<mpsc::Receiver<StreamEvent>, AgentError> {
         let url = format!(
@@ -442,6 +451,7 @@ impl ChatProvider for OpenAIProvider {
             max_tokens: None,
             tools: Some(serialized_tools),
             tool_choice: Some(serde_json::json!("auto")),
+            reasoning_effort: reasoning_effort.map(str::to_string),
         };
 
         if *signal.borrow() {
@@ -729,6 +739,51 @@ impl ChatProvider for OpenAIProvider {
         }
     }
 
+    async fn list_models(&self) -> Result<Vec<String>, AgentError> {
+        // `GET {base_url}/models` is the one listing every OpenAI-compatible
+        // server agrees on, so the catalog comes from the provider in use and
+        // not from a table shipped in the binary.
+        let url = format!("{}/models", self.config.base_url.trim_end_matches('/'));
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.config.api_key)
+            .send()
+            .await
+            .map_err(AgentError::Http)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AgentError::Api {
+                message: format!("{} does not list its models", url),
+                status_code: status.as_u16(),
+            });
+        }
+        let body: serde_json::Value = response.json().await.map_err(AgentError::Http)?;
+        // The documented shape is `{"data": [{"id": "..."}]}`. Some servers answer
+        // a bare array, which costs nothing to accept.
+        let list = body
+            .get("data")
+            .and_then(|d| d.as_array())
+            .or_else(|| body.as_array())
+            .ok_or_else(|| AgentError::Api {
+                message: format!("{} answered no model list", url),
+                status_code: status.as_u16(),
+            })?;
+        let mut ids: Vec<String> = list
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .get("id")
+                    .and_then(|id| id.as_str())
+                    .or_else(|| entry.as_str())
+                    .map(str::to_string)
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
     fn model_info(&self) -> ModelInfo {
         ModelInfo {
             provider: "openai-compatible".to_string(),
@@ -875,7 +930,7 @@ mod tests {
         };
         let provider = OpenAIProvider::new(config);
         let (_tx, rx_signal) = watch::channel(false);
-        let result = provider.stream_chat("gpt-4", &[], rx_signal).await;
+        let result = provider.stream_chat("gpt-4", &[], None, rx_signal).await;
         assert!(
             result.is_ok(),
             "stream_chat should not fail for empty messages"

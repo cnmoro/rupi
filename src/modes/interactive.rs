@@ -147,6 +147,100 @@ async fn handle_command(session: &Arc<AgentSession>, line: &str) -> CommandActio
         return CommandAction::Continue;
     }
 
+    // `/models` asks the provider in use, so the list is whatever that account
+    // actually serves. `/model` stays as it was, for anyone who typed it before.
+    if line == "/models" || line.starts_with("/models ") {
+        if let Some(wanted) = line.strip_prefix("/models ").map(str::trim) {
+            if !wanted.is_empty() {
+                session.set_model(wanted.to_string());
+                let _ = writeln!(stdout(), "Switched to model: {}", wanted);
+                let _ = stdout().flush();
+                return CommandAction::Continue;
+            }
+        }
+        let current = session.model();
+        match session.available_models().await {
+            Ok(models) if !models.is_empty() => {
+                let _ = writeln!(stdout(), "Models this provider serves:");
+                for id in &models {
+                    let mark = if *id == current { "*" } else { " " };
+                    let _ = writeln!(stdout(), " {} {}", mark, id);
+                }
+                let _ = writeln!(
+                    stdout(),
+                    "\n{} models. Current: {}. Switch with /models <id>.",
+                    models.len(),
+                    current
+                );
+            }
+            Ok(_) => {
+                let _ = writeln!(
+                    stdout(),
+                    "This provider lists no models. Current: {}. Switch with /models <id>.",
+                    current
+                );
+            }
+            Err(e) => {
+                // A provider that will not list is still usable, so say what
+                // failed and leave the session alone.
+                let _ = writeln!(
+                    stdout(),
+                    "Could not read the model list: {}\nCurrent: {}. Switch with /models <id> anyway.",
+                    e,
+                    current
+                );
+            }
+        }
+        let _ = stdout().flush();
+        return CommandAction::Continue;
+    }
+
+    if line == "/thinking" || line.starts_with("/thinking ") {
+        const LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
+        if let Some(wanted) = line.strip_prefix("/thinking ").map(str::trim) {
+            if !wanted.is_empty() {
+                let wanted = wanted.to_ascii_lowercase();
+                if !LEVELS.contains(&wanted.as_str()) {
+                    let _ = writeln!(
+                        stdout(),
+                        "Unknown level: {}. Use one of: {}.",
+                        wanted,
+                        LEVELS.join(", ")
+                    );
+                    let _ = stdout().flush();
+                    return CommandAction::Continue;
+                }
+                session.set_thinking_level(wanted.clone()).await;
+                let _ = writeln!(
+                    stdout(),
+                    "{}",
+                    if wanted == "off" {
+                        "Reasoning effort off. The request carries no such field.".to_string()
+                    } else {
+                        format!("Reasoning effort: {}.", wanted)
+                    }
+                );
+                let _ = stdout().flush();
+                return CommandAction::Continue;
+            }
+        }
+        let current = session.thinking_level().await;
+        let _ = writeln!(stdout(), "Reasoning effort: {}", current);
+        let _ = writeln!(
+            stdout(),
+            "Levels: {}. Set with /thinking <level>.",
+            LEVELS.join(", ")
+        );
+        if current == "off" {
+            let _ = writeln!(
+                stdout(),
+                "Off leaves the field out of the request, which is what a model that does not reason expects."
+            );
+        }
+        let _ = stdout().flush();
+        return CommandAction::Continue;
+    }
+
     if line == "/session" {
         let path = session.session_path().await;
         match path {
