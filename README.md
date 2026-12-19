@@ -26,8 +26,15 @@ The config file is optional when `--base-url`, `--api-key` and `--model` are all
 ### Opencode (zero-config alternative)
 
 Opencode v2 no longer hands out a static key to paste. It signs in through a
-device-code flow and keeps a rotating token of its own. Sign in with opencode,
-then tell rupi to use that account:
+device-code flow and keeps a rotating token. Rupi does that sign-in itself:
+
+```
+./rupi --opencode-login
+```
+
+It prints a URL and a code, waits for you to approve the page, and stores the
+account in `~/.config/rupi/opencode-auth.json`, readable only by its owner. Then
+turn on opencode mode:
 
 ```json
 // ~/.config/rupi.json
@@ -36,15 +43,21 @@ then tell rupi to use that account:
 }
 ```
 
+Rupi holds its own refresh token, so it renews the access token on its own, a
+minute before the stored expiry. The renewed pair is written before it is used:
+a refresh rotates the refresh token, and losing the answer leaves the account
+signed in on the server and unreachable here.
+
 ```
-opencode auth login
+./rupi --opencode-status    # which account rupi would use, and for how long
+./rupi --opencode-logout    # revoke the token, then forget it
+./rupi --opencode-login --opencode-server https://example.com/console
 ```
 
-Rupi reads the current token through `opencode auth export` at startup and never
-refreshes it. A refresh rotates the refresh token, and two programs taking turns
-with one rotating token is how both end up logged out. Opencode refreshes on its
-own schedule. When the token has expired, rupi says so and names the command
-that signs in again.
+Without its own sign-in, rupi borrows the account opencode is signed in to, read
+through `opencode auth export` at startup. Rupi never refreshes that one: two
+programs taking turns with one rotating refresh token is how both end up logged
+out. Opencode refreshes its own on its own schedule.
 
 An explicit key still works, for a key issued in the OpenCode Console:
 

@@ -145,6 +145,22 @@ pub struct Cli {
     /// Opencode provider: "opencode" (default) or "opencode-go" for a Go subscription
     #[arg(long, default_value = "opencode")]
     pub opencode_provider: String,
+
+    /// Sign in to an opencode account: prints a URL to open, then waits
+    #[arg(long)]
+    pub opencode_login: bool,
+
+    /// Revoke and forget the opencode account rupi signed in to
+    #[arg(long)]
+    pub opencode_logout: bool,
+
+    /// Show which opencode account rupi would use
+    #[arg(long)]
+    pub opencode_status: bool,
+
+    /// Console to sign in to, for an opencode deployment of your own
+    #[arg(long, default_value = crate::opencode_auth::DEFAULT_SERVER)]
+    pub opencode_server: String,
 }
 
 /// A number of days for `--prune-sessions`, which an empty value turns off.
