@@ -36,6 +36,17 @@ fn asides() -> Vec<(String, String)> {
 /// Run the interactive REPL mode with concurrent stdin + event reading.
 /// While the agent generates output, the prompt stays active for steer/follow-up.
 pub async fn run_interactive(session: Arc<AgentSession>) {
+    // Checkpoints are taken only here. A headless run has nobody to choose, and
+    // a `-p` call that quietly copied every file it touched would be a cost its
+    // caller did not ask for.
+    if let Some(path) = session.session_path().await {
+        if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+            if let Some(parent) = path.parent() {
+                crate::rewind::enable(parent.join("checkpoints").join(id));
+            }
+        }
+    }
+
     let _ = writeln!(stdout(), "rupi interactive mode. Type your prompts. Enter to submit, Alt+Enter for multi-line. Exit: Ctrl+D, /exit, /quit, or 'exit'. Double-Esc to cancel loop.");
     let _ = stdout().flush();
 
@@ -314,6 +325,91 @@ async fn handle_command(session: &Arc<AgentSession>, line: &str) -> CommandActio
         return CommandAction::Continue;
     }
 
+    // Put the files, the conversation, or both back to where a prompt found
+    // them. Interactive only, which is where the checkpoints are taken.
+    if line == "/rewind" || line.starts_with("/rewind ") {
+        if !crate::rewind::enabled() {
+            let _ = writeln!(stdout(), "Rewind is not on for this session.");
+            let _ = stdout().flush();
+            return CommandAction::Continue;
+        }
+        let points = crate::rewind::list();
+        if points.is_empty() {
+            let _ = writeln!(stdout(), "Nothing to rewind to yet: no prompt has run.");
+            let _ = stdout().flush();
+            return CommandAction::Continue;
+        }
+        let argument = line.strip_prefix("/rewind").unwrap_or("").trim();
+        if argument.is_empty() {
+            let _ = writeln!(stdout(), "Prompts in this session:");
+            for point in &points {
+                let _ = writeln!(stdout(), " {:>3}. {}", point.index, point.summary());
+            }
+            let _ = writeln!(
+                stdout(),
+                "\n/rewind <n>        put the files and the conversation back\n\
+                 /rewind <n> code   the files only\n\
+                 /rewind <n> chat   the conversation only\n\n\
+                 Reaches files the agent changed with edit or write. Anything else\n\
+                 a command touched is not tracked, so use git for those."
+            );
+            let _ = stdout().flush();
+            return CommandAction::Continue;
+        }
+        let mut parts = argument.split_whitespace();
+        let Some(index) = parts.next().and_then(|n| n.parse::<usize>().ok()) else {
+            let _ = writeln!(stdout(), "Usage: /rewind <n> [code|chat]");
+            let _ = stdout().flush();
+            return CommandAction::Continue;
+        };
+        let what = parts.next().unwrap_or("both").to_ascii_lowercase();
+        if !["both", "code", "chat"].contains(&what.as_str()) {
+            let _ = writeln!(
+                stdout(),
+                "Unknown choice: {}. Use code, chat, or neither for both.",
+                what
+            );
+            let _ = stdout().flush();
+            return CommandAction::Continue;
+        }
+        let Some(keep) = crate::rewind::message_count_at(index) else {
+            let _ = writeln!(
+                stdout(),
+                "No prompt {} in this session. There are {}.",
+                index,
+                points.len()
+            );
+            let _ = stdout().flush();
+            return CommandAction::Continue;
+        };
+        if what != "chat" {
+            let done = crate::rewind::restore_code(index);
+            let _ = writeln!(stdout(), "Restored {} file(s).", done.files);
+            for path in &done.skipped {
+                let _ = writeln!(
+                    stdout(),
+                    "  skipped {} (a symlink or a hard link reaches a file the agent never touched)",
+                    path.display()
+                );
+            }
+        }
+        if what != "code" {
+            let dropped = session.rewind_messages(keep).await;
+            let _ = writeln!(
+                stdout(),
+                "Dropped {} message(s) from the conversation.",
+                dropped
+            );
+        }
+        // The prompt comes back so it can be sent again or changed, which is the
+        // reason most rewinds happen.
+        if let Some(point) = points.iter().find(|p| p.index == index) {
+            let _ = writeln!(stdout(), "\nThe prompt was: {}", point.prompt.trim());
+        }
+        let _ = stdout().flush();
+        return CommandAction::Continue;
+    }
+
     if line == "/session" {
         let path = session.session_path().await;
         match path {
@@ -333,6 +429,10 @@ async fn handle_command(session: &Arc<AgentSession>, line: &str) -> CommandActio
 }
 
 async fn process_prompt(session: &Arc<AgentSession>, initial_input: &str) {
+    // Opened before the turn, holding the length of the conversation as it
+    // stood, which is what a conversation restore returns to.
+    crate::rewind::begin(initial_input, session.messages().await.len());
+
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     let mut interrupted: Option<String> = None;
 

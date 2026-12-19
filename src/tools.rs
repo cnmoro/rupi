@@ -1523,6 +1523,9 @@ fn execute_write(tool_call: &ToolCall) -> String {
         content.push_str(TRUNCATION_MARKER);
     }
 
+    // Keep what stood here, so a human can put it back. A file that does not
+    // exist yet is recorded as absent, and a restore removes it again.
+    crate::rewind::before_change(std::path::Path::new(&path));
     match std::fs::write(&path, &content) {
         Ok(_) => {
             let line_count = content.lines().count();
@@ -1675,6 +1678,7 @@ No edits were applied."
                 new_content.replace_range(start..end, new);
             }
 
+            crate::rewind::before_change(std::path::Path::new(&path));
             match std::fs::write(&path, &new_content) {
                 Ok(_) => {
                     if positions.len() == 1 {

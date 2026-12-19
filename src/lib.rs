@@ -16,6 +16,7 @@ pub mod provider;
 pub mod quality;
 pub mod redact;
 pub mod retention;
+pub mod rewind;
 pub mod rpc;
 pub mod rtk_filter;
 pub mod sessions;
