@@ -322,3 +322,174 @@ fn a_subagent_that_fails_reports_the_reason_instead_of_silence() {
         result
     );
 }
+
+/// A server that answers every turn with one word, for a subagent to reach.
+fn serve_plain(answer: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        while let Ok((mut socket, _)) = listener.accept() {
+            let mut buf = Vec::new();
+            let head_end = loop {
+                let mut chunk = [0u8; 8192];
+                let Ok(read) = socket.read(&mut chunk) else {
+                    return;
+                };
+                if read == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+                if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+            let length: usize = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse().ok())
+                .unwrap_or(0);
+            while buf.len() < head_end + length {
+                let mut chunk = [0u8; 8192];
+                let Ok(read) = socket.read(&mut chunk) else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+            }
+            if let Ok(mut list) = recorded.lock() {
+                list.push(String::from_utf8_lossy(&buf[head_end..]).into_owned());
+            }
+            let stream = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n\
+                 data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                 data: [DONE]\n\n",
+                answer
+            );
+            let _ = socket.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                    stream.len(),
+                    stream
+                )
+                .as_bytes(),
+            );
+            let _ = socket.flush();
+        }
+    });
+    (format!("http://127.0.0.1:{}/v1", port), seen)
+}
+
+#[test]
+fn a_task_can_name_a_provider_of_its_own() {
+    // A session runs on one provider; a task it delegates may belong somewhere
+    // else. Without this the only subagent anyone can start is another copy of
+    // the parent, and "run the wide search on the cheap account" is not sayable.
+    let (elsewhere_url, elsewhere) = serve_plain("ANSWER-FROM-ELSEWHERE");
+    let (parent_url, seen) = serve(serde_json::json!([
+        {"prompt": "stay here", "label": "home"},
+        {"prompt": "go there", "label": "away", "provider": "elsewhere", "model": "named-model"},
+    ]));
+
+    // The config declares the provider, so the agent names it and never holds a
+    // credential. A private HOME keeps the real config file out of this.
+    let home = std::env::temp_dir().join(format!("rupi-prov-home-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".config")).unwrap();
+    std::fs::write(
+        home.join(".config").join("rupi.json"),
+        serde_json::to_string(&serde_json::json!({
+            "providers": {
+                "elsewhere": {"base_url": elsewhere_url, "api_key": "k2", "model": "default-there"}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let dir = std::env::temp_dir().join(format!("rupi-prov-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rupi"))
+        .args(["--sessions-dir", dir.to_str().unwrap()])
+        .args(["--base-url", &parent_url, "--api-key", "k", "--model", "m"])
+        .args(["-p", "delegate the work"])
+        .env("HOME", &home)
+        .output()
+        .expect("rupi did not start");
+    let transcript = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+
+    let there = elsewhere.lock().unwrap().clone();
+    assert!(
+        !there.is_empty(),
+        "the named provider was never called, so the task ran on the parent's provider:\n{}",
+        transcript
+    );
+    // The task's own model, not the provider's default and not the parent's.
+    assert!(
+        there.iter().any(|body| body.contains("named-model")),
+        "the subagent did not ask for the model its task named: {:?}",
+        there
+    );
+    let result = tool_result(&seen);
+    assert!(
+        result.contains("ANSWER-FROM-ELSEWHERE"),
+        "the answer from the other provider did not come back:\n{}",
+        result
+    );
+    assert!(
+        result.contains("SUBAGENT-SPOKE"),
+        "the task with no provider named stopped running on the parent's own:\n{}",
+        result
+    );
+}
+
+#[test]
+fn a_provider_the_config_does_not_declare_is_refused_by_name() {
+    // Refused, not quietly run on the parent's provider. A subagent that was
+    // asked for one account and silently given another spends the wrong budget
+    // and reports success.
+    let (parent_url, seen) = serve(serde_json::json!([
+        {"prompt": "go there", "label": "away", "provider": "no-such-provider"},
+    ]));
+    let home = std::env::temp_dir().join(format!("rupi-prov-none-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".config")).unwrap();
+    std::fs::write(home.join(".config").join("rupi.json"), "{}").unwrap();
+
+    let dir = std::env::temp_dir().join(format!("rupi-prov-none-sess-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _ = std::process::Command::new(env!("CARGO_BIN_EXE_rupi"))
+        .args(["--sessions-dir", dir.to_str().unwrap()])
+        .args(["--base-url", &parent_url, "--api-key", "k", "--model", "m"])
+        .args(["-p", "delegate the work"])
+        .env("HOME", &home)
+        .output()
+        .expect("rupi did not start");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+
+    let result = tool_result(&seen);
+    assert!(
+        result.contains("no provider is named"),
+        "an unknown provider was not refused by name:\n{}",
+        result
+    );
+    assert!(
+        !result.contains("SUBAGENT-SPOKE"),
+        "the task ran anyway, on the parent's provider:\n{}",
+        result
+    );
+}

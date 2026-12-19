@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 use tokio::sync::{watch, Mutex, RwLock};
 
 use crate::error::AgentError;
-use crate::provider::openai::{OpenAIConfig, OpenAIProvider};
+use crate::provider::openai::OpenAIConfig;
 use crate::provider::{ChatProvider, StreamEvent};
 use crate::rpc::types::*;
 
@@ -800,7 +800,7 @@ impl AgentSession {
     ) -> Self {
         let context_window = config.context_window;
         let model = config.model.clone();
-        let provider = Arc::new(OpenAIProvider::new(config));
+        let provider = crate::provider::for_config(config);
         let mut session = Self::new(
             provider as Arc<dyn ChatProvider>,
             model,
@@ -839,7 +839,7 @@ impl AgentSession {
         crate::sessions::mark_in_use(&session_path);
         let context_window = config.context_window;
         let model = config.model.clone();
-        let provider = Arc::new(OpenAIProvider::new(config));
+        let provider = crate::provider::for_config(config);
         let mut session = Self::new_with_session_path(
             provider as Arc<dyn ChatProvider>,
             model,

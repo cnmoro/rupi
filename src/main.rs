@@ -187,6 +187,10 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
         }
     };
 
+    if cli.anthropic || file_config.is_anthropic() {
+        rupi::provider::set_native_anthropic(true);
+    }
+
     // The flag decides what every session in this process starts at. `/thinking`
     // still changes one session without touching the others.
     if let Some(level) = cli.thinking.as_deref() {
@@ -246,6 +250,8 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
         .to_string()
     } else if let Some(url) = cli.base_url.as_deref() {
         url.to_string()
+    } else if file_config.anthropic && file_config.base_url.is_none() {
+        rupi::provider::anthropic::DEFAULT_BASE_URL.to_string()
     } else {
         file_config.base_url.as_deref().unwrap_or("").to_string()
     };
@@ -257,7 +263,14 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
     } else if let Some(cli_key) = cli.api_key.as_deref() {
         rupi::auth::resolve_api_key(cli_key)
     } else {
-        rupi::auth::resolve_api_key(file_config.api_key.as_deref().unwrap_or(""))
+        let named = rupi::auth::resolve_api_key(file_config.api_key.as_deref().unwrap_or(""));
+        if named.is_empty() && rupi::provider::anthropic::is_anthropic_url(&base_url) {
+            // Where an Anthropic key already lives, so a working setup needs no
+            // second copy of it in rupi's config.
+            std::env::var("ANTHROPIC_API_KEY").unwrap_or_default()
+        } else {
+            named
+        }
     };
 
     let model = if file_config.is_opencode() {
@@ -270,6 +283,10 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
             .to_string()
     } else if let Some(m) = cli.model.as_deref() {
         m.to_string()
+    } else if file_config.model_tag.is_none()
+        && rupi::provider::anthropic::is_anthropic_url(&base_url)
+    {
+        rupi::config::ANTHROPIC_DEFAULT_MODEL.to_string()
     } else {
         file_config.model_tag.as_deref().unwrap_or("").to_string()
     };
@@ -303,8 +320,8 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
     // for OpenRouter, OpenAI, a local server or opencode without a table of its
     // own. It sits here because it needs the resolved base URL and key.
     if cli.list_models && cli.prompt.is_none() {
-        let provider = rupi::provider::openai::OpenAIProvider::new(openai_config.clone());
-        match rupi::provider::ChatProvider::list_models(&provider).await {
+        let provider = rupi::provider::for_config(openai_config.clone());
+        match provider.list_models().await {
             Ok(models) if !models.is_empty() => {
                 println!("Models at {} ({}):", openai_config.base_url, models.len());
                 for id in &models {

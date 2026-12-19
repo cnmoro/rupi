@@ -19,9 +19,33 @@ Output compression: bash command output is automatically filtered to reduce toke
 }
 ```
 
-All values can be overridden via CLI flags (`--base-url`, `--api-key`, `--model`, `--context-window`, `--timeout`, `--memory`, `--disable-yolo`, `--session`, `--sessions-dir`, `--bash-timeout-max`, `--bash-timeout-default`, `--no-context-meter`, `--list-sessions`), and each also reads a `RUPI_*` environment variable (`RUPI_BASE_URL`, `RUPI_API_KEY`, `RUPI_MODEL`, `RUPI_SESSIONS_DIR`, `RUPI_BASH_TIMEOUT_MAX`, `RUPI_BASH_TIMEOUT_DEFAULT`, `RUPI_NO_CONTEXT_METER`).
+All values can be overridden via CLI flags (`--base-url`, `--api-key`, `--model`, `--context-window`, `--timeout`, `--memory`, `--disable-yolo`, `--session`, `--sessions-dir`, `--bash-timeout-max`, `--bash-timeout-default`, `--no-context-meter`, `--list-sessions`, `--anthropic`, `--thinking`, `--list-models`), and each also reads a `RUPI_*` environment variable (`RUPI_BASE_URL`, `RUPI_API_KEY`, `RUPI_MODEL`, `RUPI_SESSIONS_DIR`, `RUPI_BASH_TIMEOUT_MAX`, `RUPI_BASH_TIMEOUT_DEFAULT`, `RUPI_NO_CONTEXT_METER`).
 
 The config file is optional when `--base-url`, `--api-key` and `--model` are all supplied — useful when running rupi somewhere without a writable `$HOME`.
+
+### Anthropic
+
+Anthropic's own API is a different protocol, not an OpenAI-compatible endpoint on
+another host: the system prompt is a top-level field, tools declare an
+`input_schema`, a tool call and its result are content blocks, `max_tokens` is
+required, and the stream is typed events. Rupi speaks it natively.
+
+```json
+// ~/.config/rupi.json
+{
+  "anthropic": true,
+  "api_key": "sk-ant-..."
+}
+```
+
+`base_url` defaults to `https://api.anthropic.com/v1` and `model_tag` to
+`claude-opus-5-5`; name either to override it. With no `api_key` in the file,
+`ANTHROPIC_API_KEY` from the environment is used. A base URL on
+`api.anthropic.com` selects this protocol on its own, and `--anthropic` selects
+it for a proxy of your own that speaks it on another host.
+
+`/thinking` maps onto Anthropic's effort levels. `off` leaves the field out of
+the request rather than sending `disabled`, which current models refuse.
 
 ### Opencode (zero-config alternative)
 
@@ -260,6 +284,43 @@ the same tools, write access included, so say plainly when it must only read.
 A subagent inherits the provider the parent resolved, passed through the
 environment. Without that it would re-read the config file and go somewhere
 else, or nowhere, and report only that a request failed.
+
+A task can name another provider instead. Declare it once in the config file,
+and the agent names it:
+
+```json
+// ~/.config/rupi.json
+{
+  "base_url": "https://openrouter.ai/api/v1",
+  "api_key": "sk-or-...",
+  "model_tag": "mistralai/mistral-small-2603",
+
+  "providers": {
+    "oc":   {"opencode": true},
+    "big":  {"anthropic": true},
+    "local": {"base_url": "http://127.0.0.1:8000/v1", "api_key": "k", "model": "glm-5.2"}
+  }
+}
+```
+
+```json
+{"tasks": [
+  {"prompt": "search the tree for every call site", "label": "wide", "provider": "oc"},
+  {"prompt": "decide which of them is wrong", "label": "hard", "provider": "big", "model": "claude-opus-5-5"}
+]}
+```
+
+So a session on one provider can put the wide, cheap part of a job on one
+account and the part that has to be right on another. `opencode` and
+`anthropic` take their endpoint and credential from what the machine is signed
+in to; any other entry names its own. `api_key` accepts the same forms the
+top-level key does, so the value can stay in the environment or behind a
+command.
+
+The agent never handles a credential: it names a provider, and a name the file
+does not declare is refused by name rather than quietly run on the parent's
+provider. A subagent asked for one account and silently given another spends
+the wrong budget and reports success.
 
 One call may start 8 subagents, and `--max-agents` (12 by default) bounds how
 many run at once. Past either the call is refused and says so, rather than

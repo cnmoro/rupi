@@ -2,6 +2,7 @@ use crate::agent::session::Message;
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
+pub mod anthropic;
 pub mod defs;
 pub mod openai;
 
@@ -42,6 +43,35 @@ pub enum StreamEvent {
         reasoning_content: String,
     },
     Error(String),
+}
+
+/// Whether the native Anthropic protocol was asked for outright.
+///
+/// Set once from the command line, for a proxy that speaks the real protocol on
+/// a host this cannot recognise by name.
+static NATIVE_ANTHROPIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ask for the native Anthropic protocol whatever the host is called.
+pub fn set_native_anthropic(on: bool) {
+    NATIVE_ANTHROPIC.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn native_anthropic() -> bool {
+    NATIVE_ANTHROPIC.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Build the provider that speaks to `config.base_url`.
+///
+/// Anthropic's own API is a different protocol, not an OpenAI-compatible
+/// endpoint on another host, so the host decides. A proxy that speaks
+/// OpenAI-compatible in front of Anthropic keeps the OpenAI path, which is what
+/// it speaks.
+pub fn for_config(config: openai::OpenAIConfig) -> std::sync::Arc<dyn ChatProvider> {
+    if native_anthropic() || anthropic::is_anthropic_url(&config.base_url) {
+        std::sync::Arc::new(anthropic::AnthropicProvider::new(config))
+    } else {
+        std::sync::Arc::new(openai::OpenAIProvider::new(config))
+    }
 }
 
 /// A provider that can stream chat completions from an OpenAI-compatible API.

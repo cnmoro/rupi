@@ -14,6 +14,9 @@ pub const OPENCODE_GO_GATEWAY: &str = "https://opencode.ai/inference/go/openai/v
 /// starting point and not a promise: `--list-opencode-models` names the rest.
 pub const OPENCODE_DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
 
+/// The model Anthropic mode uses when the config names none.
+pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-opus-5-5";
+
 /// Configuration loaded from ~/.config/rupi.json
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RupiConfig {
@@ -35,6 +38,44 @@ pub struct RupiConfig {
     /// still refresh it.
     #[serde(rename = "opencode", default)]
     pub opencode: bool,
+
+    /// Talk to Anthropic's own Messages API.
+    ///
+    /// Not an OpenAI-compatible endpoint: the protocol differs in the system
+    /// prompt, the tool schemas, how a tool call and its result are carried,
+    /// and the stream itself. Setting this points rupi at `api.anthropic.com`
+    /// and picks the client that speaks it.
+    #[serde(rename = "anthropic", default)]
+    pub anthropic: bool,
+
+    /// Other providers, by name, for a subagent to be sent to.
+    ///
+    /// A session runs on one provider. A task it hands to a subagent may belong
+    /// somewhere else: a cheap model for a wide search, a stronger one for the
+    /// part that has to be right, an account with quota left. Declaring them
+    /// here means the agent names a provider and never handles a credential.
+    #[serde(default)]
+    pub providers: std::collections::BTreeMap<String, NamedProvider>,
+}
+
+/// A provider a subagent can be sent to by name.
+///
+/// `opencode` and `anthropic` take their endpoint and credential from what this
+/// machine is signed in to; anything else names its own. `api_key` accepts the
+/// same forms the top-level key does, so a value can stay in the environment or
+/// behind a command rather than in the file.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct NamedProvider {
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default, alias = "model_tag")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub opencode: bool,
+    #[serde(default)]
+    pub anthropic: bool,
 }
 
 impl RupiConfig {
@@ -49,6 +90,18 @@ impl RupiConfig {
     /// tested. Previously the only test hand-rolled a `serde_json::from_str` and
     /// never called this code at all, so every error message and every validation
     /// rule here was uncovered.
+    /// Read the file without asking whether it can run a session on its own.
+    ///
+    /// The three session fields are commonly given on the command line instead,
+    /// and a file that holds only a `providers` map is a valid file. Validating
+    /// it as a session config throws the map away and reports nothing.
+    pub fn parse_unvalidated(path: &std::path::Path) -> Result<Self, String> {
+        let contents = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        serde_json::from_str(&contents)
+            .map_err(|e| format!("Failed to parse {}: {}", path.display(), e))
+    }
+
     pub fn load_from(path: &std::path::Path) -> Result<Self, String> {
         if !path.exists() {
             return Err(format!(
@@ -86,6 +139,15 @@ impl RupiConfig {
             .unwrap_or(self.api_key.as_deref().unwrap_or(""))
     }
 
+    /// Whether this config asks for Anthropic's own API.
+    pub fn is_anthropic(&self) -> bool {
+        self.anthropic
+            || self
+                .base_url
+                .as_deref()
+                .is_some_and(crate::provider::anthropic::is_anthropic_url)
+    }
+
     /// Whether this config asks for opencode's hosted models.
     pub fn is_opencode(&self) -> bool {
         self.opencode || self.opencode_api_key.is_some()
@@ -102,6 +164,9 @@ impl RupiConfig {
     pub fn effective_base_url(&self) -> &str {
         if self.is_opencode() {
             return opencode_gateway(self.opencode_provider.as_deref());
+        }
+        if self.anthropic && self.base_url.is_none() {
+            return crate::provider::anthropic::DEFAULT_BASE_URL;
         }
         self.base_url.as_deref().unwrap_or("")
     }
@@ -295,6 +360,8 @@ mod tests {
             opencode_api_key: None,
             opencode_provider: None,
             opencode: false,
+            anthropic: false,
+            providers: Default::default(),
         };
         assert!(config.base_url.as_deref().unwrap_or("").is_empty());
     }
@@ -308,6 +375,8 @@ mod tests {
             opencode_api_key: Some("oc_key".into()),
             opencode_provider: Some("go".into()),
             opencode: false,
+            anthropic: false,
+            providers: Default::default(),
         };
         assert_eq!(config.effective_api_key(), "oc_key");
         assert_eq!(config.effective_base_url(), OPENCODE_GO_GATEWAY);
@@ -323,6 +392,8 @@ mod tests {
             opencode_api_key: Some("oc_key".into()),
             opencode_provider: Some("zen".into()),
             opencode: false,
+            anthropic: false,
+            providers: Default::default(),
         };
         assert_eq!(config.effective_api_key(), "oc_key");
         // `zen` named a service that no longer exists.
@@ -338,6 +409,8 @@ mod tests {
             opencode_api_key: None,
             opencode_provider: None,
             opencode: false,
+            anthropic: false,
+            providers: Default::default(),
         };
         assert_eq!(config.effective_api_key(), "old-key");
         assert_eq!(config.effective_base_url(), "https://old.example.com");
@@ -455,6 +528,8 @@ mod tests {
             opencode_api_key: Some("k".into()),
             opencode_provider: None,
             opencode: false,
+            anthropic: false,
+            providers: Default::default(),
         };
         assert_eq!(config.effective_base_url(), OPENCODE_GATEWAY);
     }
@@ -481,6 +556,8 @@ mod tests {
                 opencode_api_key: None,
                 opencode_provider: Some(provider.into()),
                 opencode: true,
+                anthropic: false,
+                providers: Default::default(),
             };
             assert_eq!(
                 config.effective_base_url(),
