@@ -134,6 +134,17 @@ fn serve_turns(turns: usize) -> (String, mpsc::Receiver<Seen>) {
 
 /// Run one prompt against `base_url` and return what the server saw.
 fn ask(base_url: &str, key: &str, model: &str, rx: mpsc::Receiver<Seen>) -> Seen {
+    ask_thinking(base_url, key, model, None, rx)
+}
+
+/// The same, with a reasoning level named on the command line.
+fn ask_thinking(
+    base_url: &str,
+    key: &str,
+    model: &str,
+    thinking: Option<&str>,
+    rx: mpsc::Receiver<Seen>,
+) -> Seen {
     let dir = std::env::temp_dir().join(format!(
         "rupi-compat-{}-{:?}",
         std::process::id(),
@@ -141,7 +152,8 @@ fn ask(base_url: &str, key: &str, model: &str, rx: mpsc::Receiver<Seen>) -> Seen
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rupi"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rupi"));
+    command
         .arg("--sessions-dir")
         .arg(&dir)
         .arg("--base-url")
@@ -151,7 +163,11 @@ fn ask(base_url: &str, key: &str, model: &str, rx: mpsc::Receiver<Seen>) -> Seen
         .arg("--model")
         .arg(model)
         .arg("-p")
-        .arg("say ok")
+        .arg("say ok");
+    if let Some(level) = thinking {
+        command.arg("--thinking").arg(level);
+    }
+    let output = command
         .env_remove("RUPI_PRUNE_SESSIONS")
         .output()
         .expect("rupi did not start");
@@ -321,6 +337,46 @@ fn the_cached_prefix_does_not_move_between_turns_of_one_session() {
             old, new,
             "message {} was rewritten between turns, which drops the cached prefix",
             index
+        );
+    }
+}
+
+#[test]
+fn no_reasoning_field_goes_out_unless_it_is_asked_for() {
+    // The default must put exactly the bytes on the wire that worked before the
+    // field existed. A server that rejects unknown fields answers 400 to the
+    // whole request, so an always-sent `reasoning_effort` would break every
+    // provider that does not know it.
+    let (base_url, rx) = serve_one();
+    let seen = ask(&base_url, "k", "m", rx);
+    assert!(
+        seen.body.get("reasoning_effort").is_none(),
+        "a reasoning field went out with no level asked for: {:?}",
+        seen.body.get("reasoning_effort")
+    );
+
+    // Off is a level, and it means the same as not asking.
+    let (base_url, rx) = serve_one();
+    let seen = ask_thinking(&base_url, "k", "m", Some("off"), rx);
+    assert!(
+        seen.body.get("reasoning_effort").is_none(),
+        "off still sent a reasoning field: {:?}",
+        seen.body.get("reasoning_effort")
+    );
+}
+
+#[test]
+fn a_named_reasoning_level_reaches_the_request() {
+    // The level was stored in the session and read back by the RPC layer, but
+    // never reached the provider, so every setting of it did nothing.
+    for level in ["low", "medium", "high"] {
+        let (base_url, rx) = serve_one();
+        let seen = ask_thinking(&base_url, "k", "m", Some(level), rx);
+        assert_eq!(
+            seen.body["reasoning_effort"],
+            serde_json::json!(level),
+            "level {} did not reach the request",
+            level
         );
     }
 }

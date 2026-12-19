@@ -48,10 +48,13 @@ pub enum StreamEvent {
 #[async_trait]
 pub trait ChatProvider: Send + Sync {
     /// Stream a chat completion. Returns a receiver that yields StreamEvents.
+    /// `reasoning_effort` is what the session's thinking level asks of a
+    /// reasoning model. `None` sends no such field at all.
     async fn stream_chat(
         &self,
         model: &str,
         messages: &[Message],
+        reasoning_effort: Option<&str>,
         signal: tokio::sync::watch::Receiver<bool>,
     ) -> Result<mpsc::Receiver<StreamEvent>, crate::error::AgentError>;
 
@@ -84,4 +87,13 @@ pub trait ChatProvider: Send + Sync {
 
     /// Get the model info.
     fn model_info(&self) -> crate::rpc::types::ModelInfo;
+
+    /// The models this provider says it serves, asked of the provider itself.
+    ///
+    /// A default of "none" rather than an error: a provider that does not answer
+    /// `GET /models` is not broken, it just cannot be listed, and the caller
+    /// prints what it was given.
+    async fn list_models(&self) -> Result<Vec<String>, crate::error::AgentError> {
+        Ok(Vec::new())
+    }
 }

@@ -214,7 +214,7 @@ A REPL for a person at a keyboard. It runs the same engine as RPC mode, so it is
 - **Press Enter** → queues as **follow-up**: the message is saved and processed after the current response finishes.
 - **`/steer <message>`** → **interrupts immediately**: the agent receives your message right away and pivots.
 
-Commands: `/goal <desc>`, `/model <name>`, `/compact`, `/steer <message>`, `/loop <prompt>`, `/stop`, `/session`. With `--disable-yolo`, typing while the agent works is unavailable: the approval prompt needs the terminal, and two readers on one terminal means the prompt never receives your answer. Exit with `Ctrl+D`, `/exit`, `/quit`, or `exit`. Use `/session` to show the current session ID.
+Commands: `/goal <desc>`, `/models`, `/thinking`, `/model <name>`, `/compact`, `/steer <message>`, `/loop <prompt>`, `/stop`, `/session`. With `--disable-yolo`, typing while the agent works is unavailable: the approval prompt needs the terminal, and two readers on one terminal means the prompt never receives your answer. Exit with `Ctrl+D`, `/exit`, `/quit`, or `exit`. Use `/session` to show the current session ID.
 
 ### Loop mode — `set_loop` over RPC, `/loop <prompt>` interactively
 
@@ -240,6 +240,29 @@ A decision is accepted only from inside the round the driver opened. `N` must ma
 `/goal` with no argument shows the objective and its status.
 
 RPC has no goal command. A headless caller drives rounds itself — it owns the prompt loop already — or uses `set_loop`, which repeats one prompt until it is stopped. The goal tool the model calls to end a run is only wired to the two keyboard modes.
+
+### Models and reasoning
+
+`/models` asks the provider in use which models it serves and prints them, with
+`*` on the current one. `/models <id>` switches. The list comes from
+`GET {base_url}/models`, the one listing every OpenAI-compatible provider agrees
+on, so it is the account's real catalog and not a table shipped in the binary. A
+provider that does not answer that path still works; the command says so and
+`/models <id>` still switches.
+
+`/thinking` reads or sets how hard a reasoning model must think: `off`, `low`,
+`medium` or `high`. Headless use has `--thinking <level>`, which sets what every
+session in the process starts at, and `--list-models` for the catalog.
+
+Off is the default, and it sends no reasoning field at all. This matters: a
+server that rejects unknown fields answers 400 to the whole request, so a user
+who does not ask for reasoning sends exactly the bytes that worked before the
+setting existed.
+
+```bash
+./rupi --list-models
+./rupi --thinking high -p "task that deserves the effort"
+```
 
 ## How it works
 

@@ -105,7 +105,10 @@ async fn preserves_utf8_split_across_network_chunks_and_stops_at_done() {
     });
     let provider = OpenAIProvider::new(config(url));
     let (_cancel, signal) = watch::channel(false);
-    let mut rx = provider.stream_chat("test", &[], signal).await.unwrap();
+    let mut rx = provider
+        .stream_chat("test", &[], None, signal)
+        .await
+        .unwrap();
     let text = tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(event) = rx.recv().await {
             if let StreamEvent::Done(result) = event {
@@ -135,6 +138,7 @@ impl ChatProvider for ControlledProvider {
         &self,
         _: &str,
         messages: &[Message],
+        _reasoning_effort: Option<&str>,
         mut signal: watch::Receiver<bool>,
     ) -> Result<mpsc::Receiver<StreamEvent>, AgentError> {
         self.requests.lock().unwrap().push(messages.to_vec());
@@ -434,6 +438,7 @@ impl ChatProvider for SilentAfterDelta {
         &self,
         _: &str,
         _: &[Message],
+        _reasoning_effort: Option<&str>,
         _: watch::Receiver<bool>,
     ) -> Result<mpsc::Receiver<StreamEvent>, AgentError> {
         let (tx, rx) = mpsc::channel(4);
@@ -506,6 +511,7 @@ impl ChatProvider for Unstoppable {
         &self,
         _: &str,
         _: &[Message],
+        _reasoning_effort: Option<&str>,
         _: watch::Receiver<bool>,
     ) -> Result<mpsc::Receiver<StreamEvent>, AgentError> {
         tokio::time::sleep(Duration::from_millis(2500)).await;
@@ -578,6 +584,7 @@ impl ChatProvider for NeverFinishes {
         &self,
         _: &str,
         _: &[Message],
+        _reasoning_effort: Option<&str>,
         _: watch::Receiver<bool>,
     ) -> Result<mpsc::Receiver<StreamEvent>, AgentError> {
         std::future::pending::<()>().await;
@@ -637,6 +644,7 @@ impl ChatProvider for SlowAnswers {
         &self,
         _: &str,
         _: &[Message],
+        _reasoning_effort: Option<&str>,
         mut signal: watch::Receiver<bool>,
     ) -> Result<mpsc::Receiver<StreamEvent>, AgentError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -765,6 +773,7 @@ impl ChatProvider for CutsTheStream {
         &self,
         _: &str,
         _: &[Message],
+        _reasoning_effort: Option<&str>,
         _: watch::Receiver<bool>,
     ) -> Result<mpsc::Receiver<StreamEvent>, AgentError> {
         let (tx, rx) = mpsc::channel(4);

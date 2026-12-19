@@ -187,6 +187,12 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
         }
     };
 
+    // The flag decides what every session in this process starts at. `/thinking`
+    // still changes one session without touching the others.
+    if let Some(level) = cli.thinking.as_deref() {
+        rupi::agent::session::set_default_thinking_level(level);
+    }
+
     // Handle --list-opencode-models early, for the same reason as the session list:
     // a prompt names work to do, and a listing is not that work.
     if cli.list_opencode_models && cli.prompt.is_none() {
@@ -292,6 +298,30 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
         reasoning: cli.reasoning,
         timeout_secs: cli.timeout,
     };
+
+    // `--list-models` asks the provider that is actually configured, so it answers
+    // for OpenRouter, OpenAI, a local server or opencode without a table of its
+    // own. It sits here because it needs the resolved base URL and key.
+    if cli.list_models && cli.prompt.is_none() {
+        let provider = rupi::provider::openai::OpenAIProvider::new(openai_config.clone());
+        match rupi::provider::ChatProvider::list_models(&provider).await {
+            Ok(models) if !models.is_empty() => {
+                println!("Models at {} ({}):", openai_config.base_url, models.len());
+                for id in &models {
+                    let mark = if *id == openai_config.model { "*" } else { " " };
+                    println!(" {} {}", mark, id);
+                }
+            }
+            Ok(_) => {
+                println!("{} lists no models.", openai_config.base_url);
+            }
+            Err(e) => {
+                eprintln!("Could not read the model list: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     // Load skills
     let loaded_skills: Vec<Skill> = rupi::config::skills_dir()

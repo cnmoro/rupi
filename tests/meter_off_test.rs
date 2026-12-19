@@ -40,6 +40,7 @@ impl ChatProvider for RecordingProvider {
         &self,
         _model: &str,
         messages: &[Message],
+        _reasoning_effort: Option<&str>,
         _signal: tokio::sync::watch::Receiver<bool>,
     ) -> Result<mpsc::Receiver<StreamEvent>, rupi::error::AgentError> {
         self.requests.lock().unwrap().push(messages.to_vec());

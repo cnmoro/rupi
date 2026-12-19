@@ -129,7 +129,10 @@ async fn test_mock_server_streaming_response() {
 
     let provider = OpenAIProvider::new(config);
     let (_cancel, signal) = tokio::sync::watch::channel(false);
-    let mut stream = provider.stream_chat("gpt-4", &[], signal).await.unwrap();
+    let mut stream = provider
+        .stream_chat("gpt-4", &[], None, signal)
+        .await
+        .unwrap();
     let mut text = String::new();
     let mut usage = None;
     while let Some(event) = stream.recv().await {
@@ -164,7 +167,7 @@ async fn test_mock_server_error_response() {
     let provider = OpenAIProvider::new(config);
     let (_cancel, signal) = tokio::sync::watch::channel(false);
     let error = provider
-        .stream_chat("gpt-4", &[], signal)
+        .stream_chat("gpt-4", &[], None, signal)
         .await
         .unwrap_err();
     assert!(matches!(
