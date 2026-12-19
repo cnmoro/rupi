@@ -54,6 +54,41 @@ pub fn spawn_streaming_reader(
             if stop.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
+            // Wait with a timeout rather than blocking in `read`.
+            //
+            // Checking `stop` before a blocking read only looks right. When the
+            // turn ended, this thread was already inside `read`, waiting on a
+            // byte that had not been typed yet. It woke on the next line the
+            // user typed, ate it, and sent it on as a follow-up prompt — so
+            // every slash command typed right after a turn was swallowed and
+            // handed to the model instead of being run. `/thinking` came back
+            // as an answer about thinking.
+            //
+            // Windows keeps the blocking read: there is no poll on a console
+            // handle, and that platform has no fix here worth the risk of
+            // breaking its build.
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let mut fds = libc::pollfd {
+                    fd: std::io::stdin().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // 50 ms: short enough that the thread goes away promptly, long
+                // enough not to spin.
+                let ready = unsafe { libc::poll(&mut fds, 1, 50) };
+                if ready == 0 {
+                    continue;
+                }
+                if ready < 0 {
+                    let last = std::io::Error::last_os_error();
+                    if last.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+            }
             let mut byte = [0u8; 1];
             match stdin.read(&mut byte) {
                 Ok(0) => {

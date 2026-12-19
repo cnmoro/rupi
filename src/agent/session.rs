@@ -993,6 +993,45 @@ recoverable. Re-run the command if you need it.]",
         self.messages.read().await.clone()
     }
 
+    /// Answer a question about this conversation without joining it.
+    ///
+    /// The point of a side question is that it costs the conversation nothing:
+    /// it reads the history and leaves no message behind, so the next real turn
+    /// sends the same prefix it would have sent anyway. Asking one must not
+    /// change what the agent is working on.
+    ///
+    /// No tools, deliberately. A side question answers from what is already in
+    /// context; work that needs to go and find something out is a prompt, or a
+    /// subagent. `complete_aligned` sends the conversation's own system prompt
+    /// and the tool schemas, so the request is a genuine prefix of the last
+    /// routed one and the provider's cache is reused. Without that alignment
+    /// every side question would pay for the whole conversation again.
+    pub async fn side_question(&self, question: &str) -> Result<String, crate::error::AgentError> {
+        let question = question.trim();
+        if question.is_empty() {
+            return Err(crate::error::AgentError::Config(
+                "a side question needs a question".to_string(),
+            ));
+        }
+        let prompt_text = self.system_prompt.read().await.clone();
+        let history = self.messages.read().await.clone();
+        let mut messages = Vec::with_capacity(history.len() + 2);
+        messages.push(Message::new("system", &prompt_text));
+        messages.extend(history);
+        messages.push(Message::new(
+            "user",
+            &format!(
+                "<side-question>\n{}\n</side-question>\n\nAnswer this from what is already in \
+                 this conversation. Do not call a tool and do not act on the repository: this \
+                 question is asked beside the work, and your answer is not part of it. Keep it \
+                 short. Say plainly when the conversation does not hold the answer.",
+                question
+            ),
+        ));
+        let model = self.model();
+        self.provider.complete_aligned(&model, &messages).await
+    }
+
     /// The models the provider in use says it serves.
     pub async fn available_models(&self) -> Result<Vec<String>, crate::error::AgentError> {
         self.provider.list_models().await
