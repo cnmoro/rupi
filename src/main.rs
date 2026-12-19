@@ -323,6 +323,14 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
         return;
     }
 
+    // A subagent is a fresh process and re-reads the config file, so it is told
+    // which provider this one resolved.
+    rupi::tools::set_agent_provider(
+        &openai_config.base_url,
+        &openai_config.api_key,
+        &openai_config.model,
+    );
+
     // Load skills
     let loaded_skills: Vec<Skill> = rupi::config::skills_dir()
         .map(|d| skills::load_skills(&d))

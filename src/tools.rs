@@ -138,6 +138,7 @@ pub fn all_tools() -> Vec<ToolDef> {
         search_code_tool(),
         todo_write_tool(),
         goal_tool(),
+        agent_tool(),
     ]
 }
 
@@ -562,6 +563,7 @@ pub fn execute_tool(tool_call: &ToolCall, ctx: &ToolContext) -> String {
         "ls" => execute_ls(&tool_call.arguments),
         "search_code" => execute_search_code(&tool_call.arguments),
         "todo_write" => execute_todo_write(&tool_call.arguments, ctx),
+        "agent" => execute_agent(&tool_call.arguments),
         "goal" => execute_goal(&tool_call.arguments, ctx),
         _ => format!("Unknown tool: {}", tool_call.name),
     }
@@ -4666,4 +4668,290 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
         assert_eq!(result, "No results found for: fixture\n");
     }
+}
+
+/// How long one subagent may run, when the call names nothing.
+const AGENT_DEFAULT_TIMEOUT_SECS: u64 = 300;
+
+/// The ceiling on that, whatever the call asks for.
+const AGENT_MAX_TIMEOUT_SECS: u64 = 1800;
+
+/// Subagents one call may start. Past this the call is refused rather than
+/// queued: a model that asked for forty parallel reviews wants to hear that it
+/// cannot have them, not to wait.
+const AGENT_MAX_PER_CALL: usize = 8;
+
+/// The provider a subagent inherits: base URL, key and model.
+///
+/// A subagent is a fresh process, so it re-reads the config file and would
+/// otherwise talk to whatever that file names — not to the provider its parent
+/// was actually given on the command line. Delegation would then go somewhere
+/// else, or nowhere, and say only that a request failed.
+static AGENT_PROVIDER: std::sync::RwLock<Option<(String, String, String)>> =
+    std::sync::RwLock::new(None);
+
+/// Record the provider subagents inherit. Called once, at startup.
+pub fn set_agent_provider(base_url: &str, api_key: &str, model: &str) {
+    if let Ok(mut slot) = AGENT_PROVIDER.write() {
+        *slot = Some((base_url.to_string(), api_key.to_string(), model.to_string()));
+    }
+}
+
+/// Subagents one call may start.
+pub fn agent_max_per_call() -> usize {
+    AGENT_MAX_PER_CALL
+}
+
+fn agent_tool() -> ToolDef {
+    ToolDef {
+        name: "agent",
+        description: "Start one or more subagents and wait for all of them. Each gets a fresh \
+                      context, the same tools you have, and the current directory. Their answers \
+                      come back together, labelled. Use it when parts of the work are genuinely \
+                      independent — reviewing several areas at once, or a search that would fill \
+                      your context. Doing the work yourself is cheaper when the steps depend on \
+                      each other. A subagent sees no part of this conversation, so each prompt \
+                      must carry everything it needs: what to do, which paths, and what to \
+                      report. A subagent cannot start further subagents.",
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "description": "The subagents to run, all at once. Keep it to the work that is really independent.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "prompt": {
+                                "type": "string",
+                                "description": "The whole task, self-contained. The subagent sees none of this conversation."
+                            },
+                            "label": {
+                                "type": "string",
+                                "description": "A short name for this one, used to label its answer."
+                            }
+                        },
+                        "required": ["prompt"]
+                    }
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": "Seconds each subagent may run (default 300, max 1800).",
+                    "default": 300
+                }
+            },
+            "required": ["tasks"]
+        }),
+    }
+}
+
+/// One subagent's outcome.
+struct AgentOutcome {
+    label: String,
+    /// The answer on success, or the reason it has none.
+    result: Result<String, String>,
+}
+
+/// Start subagents, wait for all of them, and report each one.
+///
+/// Synchronous on purpose. A caller that must poll for an answer has to be
+/// written to poll, and the model already has a turn structure that waits: it
+/// asks, the tool returns, it reads. Everything here is about removing the
+/// shell from between the two. The old way was for the model to write
+/// `rupi -p '...' & rupi -p '...' & wait` into bash and read output files back,
+/// which put task text through two layers of quoting and lost the exit code of
+/// any agent whose output file happened to be non-empty.
+fn execute_agent(args: &Value) -> String {
+    // Depth, first. A subagent that could start subagents turns one refused
+    // ceiling into a tree.
+    if started_by_an_agent() {
+        return "agent: refused. A subagent cannot start further subagents. Do this work \
+                yourself, or report back that it needs another round."
+            .to_string();
+    }
+
+    let Some(tasks) = args.get("tasks").and_then(|t| t.as_array()) else {
+        return "agent: tasks is required, as an array of {prompt, label}.".to_string();
+    };
+    if tasks.is_empty() {
+        return "agent: tasks is empty, so there is nothing to start.".to_string();
+    }
+    if tasks.len() > AGENT_MAX_PER_CALL {
+        return format!(
+            "agent: refused. {} tasks asked for, and one call may start {}. Send fewer, or \
+             split the work across turns.",
+            tasks.len(),
+            AGENT_MAX_PER_CALL
+        );
+    }
+
+    // The process-wide ceiling, counting what is already running.
+    let limit = agent_limit();
+    let live = live_agent_count();
+    let room = limit.saturating_sub(live);
+    if tasks.len() > room {
+        return format!(
+            "agent: refused. {} already running against a limit of {}, so there is room for {}. \
+             Asked for {}.",
+            live,
+            limit,
+            room,
+            tasks.len()
+        );
+    }
+
+    let timeout = args
+        .get("timeout")
+        .and_then(|t| t.as_u64())
+        .unwrap_or(AGENT_DEFAULT_TIMEOUT_SECS)
+        .clamp(1, AGENT_MAX_TIMEOUT_SECS);
+
+    let Ok(binary) = std::env::current_exe() else {
+        return "agent: this binary's own path could not be read, so no subagent can be started."
+            .to_string();
+    };
+
+    // Start them all, then wait. Starting and waiting one at a time would run
+    // them in sequence, which is the one thing this tool exists to avoid.
+    let mut running = Vec::new();
+    for (index, task) in tasks.iter().enumerate() {
+        let label = task
+            .get("label")
+            .and_then(|l| l.as_str())
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("agent {}", index + 1));
+        let Some(prompt) = task.get("prompt").and_then(|p| p.as_str()) else {
+            running.push((label, Err("no prompt".to_string())));
+            continue;
+        };
+        if prompt.trim().is_empty() {
+            running.push((label, Err("the prompt is empty".to_string())));
+            continue;
+        }
+        // The task goes in as one argument. No shell, so its quotes, newlines
+        // and dollar signs are its own.
+        let mut command = std::process::Command::new(&binary);
+        command
+            .arg("-p")
+            .arg(prompt)
+            .env(SUBAGENT_VAR, new_exec_id());
+        // The same provider the parent is using, so a subagent is not quietly
+        // routed somewhere else by a config file.
+        if let Ok(slot) = AGENT_PROVIDER.read() {
+            if let Some((base_url, api_key, model)) = slot.as_ref() {
+                command
+                    .env("RUPI_BASE_URL", base_url)
+                    .env("RUPI_API_KEY", api_key)
+                    .env("RUPI_MODEL", model);
+            }
+        }
+        let spawned = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        match spawned {
+            Ok(child) => running.push((label, Ok(child))),
+            Err(e) => running.push((label, Err(format!("could not start: {}", e)))),
+        }
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    let mut outcomes = Vec::new();
+    for (label, slot) in running {
+        let child = match slot {
+            Ok(child) => child,
+            Err(reason) => {
+                outcomes.push(AgentOutcome {
+                    label,
+                    result: Err(reason),
+                });
+                continue;
+            }
+        };
+        outcomes.push(AgentOutcome {
+            label,
+            result: wait_for_agent(child, deadline),
+        });
+    }
+
+    render_agent_outcomes(&outcomes)
+}
+
+/// Wait for one subagent until `deadline`, then kill it.
+///
+/// The deadline is shared across the call, so the timeout bounds the whole
+/// tool rather than being paid once per agent in turn.
+fn wait_for_agent(
+    mut child: std::process::Child,
+    deadline: std::time::Instant,
+) -> Result<String, String> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = child.wait_with_output().map_err(|e| e.to_string())?;
+                let answer = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let complaint = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if status.success() {
+                    if answer.is_empty() {
+                        // Exit zero with nothing on stdout is not an answer, and
+                        // reporting it as one is how a caller mistakes silence
+                        // for agreement.
+                        return Err(format!(
+                            "finished without an answer{}",
+                            if complaint.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {}", complaint)
+                            }
+                        ));
+                    }
+                    return Ok(answer);
+                }
+                let code = status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string());
+                return Err(format!(
+                    "exit {}{}",
+                    code,
+                    if complaint.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", complaint)
+                    }
+                ));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("timed out and was stopped".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("could not be waited for: {}", e)),
+        }
+    }
+}
+
+/// One block per subagent, so a failure is as readable as an answer.
+fn render_agent_outcomes(outcomes: &[AgentOutcome]) -> String {
+    let finished = outcomes.iter().filter(|o| o.result.is_ok()).count();
+    let mut out = format!("{} of {} subagent(s) answered.\n", finished, outcomes.len());
+    for outcome in outcomes {
+        match &outcome.result {
+            Ok(answer) => {
+                out.push_str(&format!("\n=== {} ===\n{}\n", outcome.label, answer));
+            }
+            Err(reason) => {
+                out.push_str(&format!(
+                    "\n=== {} (no answer) ===\n{}\n",
+                    outcome.label, reason
+                ));
+            }
+        }
+    }
+    out
 }

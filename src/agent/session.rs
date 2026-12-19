@@ -354,33 +354,24 @@ what you print. Do not start further agents. Answer the task you were given, and
 thing you say the answer itself — the agent that started you sees only your final message."
             .to_string();
     }
-    let binary = std::env::current_exe()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| "rupi".to_string());
-    let ceiling = crate::tools::bash_timeout_max();
     let limit = crate::tools::agent_limit();
+    let per_call = crate::tools::agent_max_per_call();
     format!(
-        "\n\nSubagents: you can start other agents to work in parallel, with the bash tool and \
-this binary:\n\
-  {binary} -p '<the whole task>'\n\
-It prints that agent's final answer to stdout and nothing else. The subagent starts with an empty \
-context and sees no part of this conversation, so the task string must carry everything it needs: \
-what to do, which paths, and what to report back. It runs in the current directory with the same \
-tools you have, including write access, so say plainly when it must only read.\n\
-Run several at once and collect them:\n\
-  {binary} -p 'task one' > /tmp/sub1.out 2> /tmp/sub1.err & {binary} -p 'task two' > /tmp/sub2.out 2> /tmp/sub2.err & wait\n\
-then read the files. Quote the task with single quotes so its own quotes survive the shell. A \
-subagent that fails exits non-zero and prints nothing on stdout, with the reason on stderr, so read \
-the error file when an output file is empty.\n\
-Pass a `timeout` on the bash call that fits the work; the ceiling is {ceiling}s. For work that needs \
-longer than that, start it with `&` and no `wait`, redirect its output to a file, and read the file \
-on a later turn.\n\
+        "\n\nSubagents: the `agent` tool starts other agents and waits for them. Give it a list \
+of tasks and they run at once; their answers come back together, each under its label.\n\
+Each subagent starts with an empty context and sees no part of this conversation, so every prompt \
+must carry what it needs: what to do, which paths, and what to report back. It runs in the current \
+directory with the same tools you have, including write access, so say plainly when it must only \
+read.\n\
+One call may start {per_call} of them, and at most {limit} agents of this binary run at once. Past \
+either, the call is refused and says so, rather than queueing.\n\
+A subagent that fails comes back with the reason in place of an answer, so read the block rather \
+than assuming silence means success.\n\
 Use a subagent when the user asks for one, or when parts of the work are genuinely independent — a \
 review of several areas at once, or a search that would fill your context. Doing it yourself is \
 cheaper and simpler when the steps depend on each other.\n\
 A subagent cannot start further agents, and this is enforced rather than asked: a rupi started from \
-inside a tool call is recognised by its parent process, whatever its command line says. At most \
-{limit} agents of this binary may run at once, and a start beyond that is refused."
+inside a tool call is recognised by its parent process, whatever its command line says."
     )
 }
 
@@ -3423,24 +3414,27 @@ mod prompt_escaping_tests {
     }
 
     #[test]
-    fn an_agent_is_told_how_to_start_another_one() {
+    fn an_agent_is_told_the_tool_that_starts_another_one() {
         let prompt = build_system_prompt(&[], &[], false, Some("a date"));
         assert!(prompt.contains("Subagents:"), "no subagent instructions");
+        // The tool, not a shell command. A command line meant the task string
+        // went through two layers of quoting on its way to the subagent.
         assert!(
-            prompt.contains(" -p "),
-            "the command to start one is missing"
+            prompt.contains("`agent` tool"),
+            "the tool that starts one is not named"
         );
         assert!(
-            prompt.contains(&crate::tools::bash_timeout_max().to_string()),
-            "the real bash ceiling is not stated"
+            !prompt.contains(" -p '<the whole task>'"),
+            "the old shell recipe is still being taught"
         );
-        // The path must be this binary, not a bare name a shell may not resolve.
-        let binary = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap();
+        // Both ceilings, from the values in force rather than from prose.
         assert!(
-            prompt.contains(&binary),
-            "the binary path is not the real one"
+            prompt.contains(&crate::tools::agent_limit().to_string()),
+            "the process-wide agent limit is not stated"
+        );
+        assert!(
+            prompt.contains(&crate::tools::agent_max_per_call().to_string()),
+            "the per-call ceiling is not stated"
         );
     }
 
@@ -3451,11 +3445,11 @@ mod prompt_escaping_tests {
         let sub = subagent_section_for(true);
         assert!(sub.contains("You are a subagent"), "no subagent notice");
         assert!(
-            !sub.contains("you can start other agents"),
+            !sub.contains("`agent` tool starts"),
             "a subagent was told how to start more agents"
         );
         assert!(
-            subagent_section_for(false).contains("you can start other agents"),
+            subagent_section_for(false).contains("`agent` tool starts"),
             "the main agent lost its instructions"
         );
     }
