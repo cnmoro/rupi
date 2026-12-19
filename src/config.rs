@@ -8,10 +8,11 @@ pub const OPENCODE_GO_GATEWAY: &str = "https://opencode.ai/inference/go/openai/v
 
 /// The model rupi asks for when opencode mode names none.
 ///
-/// A free model, because opencode mode says nothing about a subscription. Any
-/// hardcoded id goes stale as the gateway's line-up turns over, so this is a
+/// One id both gateways serve. A `-free` id exists only on the ordinary gateway
+/// and only inside a usage limit, so it is not a default a Go subscriber can
+/// use. Any hardcoded id goes stale as the line-up turns over, so this is a
 /// starting point and not a promise: `--list-opencode-models` names the rest.
-pub const OPENCODE_DEFAULT_MODEL: &str = "deepseek-v4.1-flash-free";
+pub const OPENCODE_DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
 
 /// Configuration loaded from ~/.config/rupi.json
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -112,9 +113,49 @@ impl RupiConfig {
 /// that no longer exists, and refusing an old config file outright would be a
 /// worse answer than serving the models that replaced it.
 pub fn opencode_gateway(provider: Option<&str>) -> &'static str {
-    match provider.map(str::trim) {
-        Some("go" | "opencode-go") => OPENCODE_GO_GATEWAY,
+    opencode_gateway_named(provider, None)
+}
+
+/// The gateway for a signed-in account, when no provider was named.
+pub fn opencode_gateway_for(account: &crate::opencode_auth::Account) -> &'static str {
+    if account.go {
+        OPENCODE_GO_GATEWAY
+    } else {
+        OPENCODE_GATEWAY
+    }
+}
+
+/// The gateway a provider name selects, or the one the account is entitled to.
+///
+/// A named provider wins: it is the user's own choice, and the way to reach the
+/// other gateway on purpose. With nothing named, `go` decides. Defaulting to
+/// the ordinary gateway for a Go subscriber refuses the models the subscription
+/// pays for, with a 402 about an empty balance.
+pub fn opencode_gateway_named(provider: Option<&str>, go: Option<bool>) -> &'static str {
+    match opencode_provider_id(provider, go) {
+        "opencode-go" => OPENCODE_GO_GATEWAY,
         _ => OPENCODE_GATEWAY,
+    }
+}
+
+/// The provider this run uses, as both gateways and catalogs name it.
+///
+/// One normalisation for the gateway and the model list, so the list cannot
+/// name models the gateway will not serve. `zen` named a retired service and
+/// resolves to the ordinary provider.
+pub fn opencode_provider_id(provider: Option<&str>, go: Option<bool>) -> &'static str {
+    match provider.map(str::trim) {
+        Some("go" | "opencode-go") => "opencode-go",
+        Some("opencode" | "zen") => "opencode",
+        // Nothing named, or a name this version does not know: the account
+        // decides, because only one of the two gateways will bill it.
+        _ => {
+            if go == Some(true) {
+                "opencode-go"
+            } else {
+                "opencode"
+            }
+        }
     }
 }
 
@@ -301,6 +342,81 @@ mod tests {
         assert_eq!(config.effective_api_key(), "old-key");
         assert_eq!(config.effective_base_url(), "https://old.example.com");
         assert!(!config.is_opencode());
+    }
+
+    #[test]
+    fn the_account_picks_the_gateway_when_no_provider_is_named() {
+        // The two gateways bill different places. Sending a Go subscriber to
+        // the ordinary one is answered 402 about an empty balance, for a model
+        // the subscription pays for.
+        assert_eq!(
+            opencode_gateway_named(None, Some(true)),
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+        assert_eq!(
+            opencode_gateway_named(None, Some(false)),
+            "https://opencode.ai/inference/openai/v1"
+        );
+        // Nothing known is not the same as known to have no subscription, but
+        // the ordinary gateway is the one that refuses with a message naming
+        // the subscription, so it is the safer of the two to guess.
+        assert_eq!(
+            opencode_gateway_named(None, None),
+            "https://opencode.ai/inference/openai/v1"
+        );
+    }
+
+    #[test]
+    fn a_named_provider_beats_the_account() {
+        // Naming one is how the other gateway is reached on purpose.
+        assert_eq!(
+            opencode_gateway_named(Some("opencode"), Some(true)),
+            "https://opencode.ai/inference/openai/v1"
+        );
+        assert_eq!(
+            opencode_gateway_named(Some("opencode-go"), Some(false)),
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+        assert_eq!(
+            opencode_gateway_named(Some("go"), None),
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+    }
+
+    #[test]
+    fn the_catalog_and_the_gateway_agree_on_the_provider() {
+        // One normalisation for both, or `--list-opencode-models` names models
+        // the gateway refuses. The old code mapped everything except `zen` to
+        // the Go catalog, so a user without a subscription was shown a list
+        // they could not call.
+        for (named, go) in [
+            (None, Some(true)),
+            (None, Some(false)),
+            (None, None),
+            (Some("go"), None),
+            (Some("opencode-go"), Some(false)),
+            (Some("opencode"), Some(true)),
+            (Some("zen"), Some(true)),
+            (Some("something-new"), Some(true)),
+        ] {
+            let id = opencode_provider_id(named, go);
+            let gateway = opencode_gateway_named(named, go);
+            let expected = if id == "opencode-go" {
+                OPENCODE_GO_GATEWAY
+            } else {
+                OPENCODE_GATEWAY
+            };
+            assert_eq!(gateway, expected, "{:?} {:?} -> {}", named, go, id);
+        }
+        assert_eq!(opencode_provider_id(Some("zen"), None), "opencode");
+    }
+
+    #[test]
+    fn the_default_model_is_one_both_gateways_serve() {
+        // A `-free` id exists only on the ordinary gateway, inside a usage
+        // limit, so it is not a default a Go subscriber can use.
+        assert_eq!(OPENCODE_DEFAULT_MODEL, "deepseek-v4.1-flash");
+        assert!(!OPENCODE_DEFAULT_MODEL.ends_with("-free"));
     }
 
     #[test]
