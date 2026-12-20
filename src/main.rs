@@ -139,7 +139,11 @@ sweep stopped there. The count above is not the whole store."
         return;
     }
     if cli.opencode_status {
-        rupi::opencode_auth::status();
+        // Exit 1 when there is no credential, so `rupi --opencode-status` can be
+        // asked the question rather than read.
+        if !rupi::opencode_auth::status() {
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -384,6 +388,19 @@ Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
 
     let memory = cli.memory;
     let session_id = cli.session.as_deref();
+
+    // Approval is a human at a terminal answering y/N. No other mode has one:
+    // RPC and raw carry structured traffic on stdin, and a one-shot run has
+    // nobody to ask. Accepting the flag there and running without approvals is
+    // worse than refusing it — the caller believes a gate is in place.
+    if cli.disable_yolo && cli.mode() != "interactive" {
+        eprintln!(
+            "rupi: --disable-yolo asks a human to approve each tool call, and {} mode has no human \
+to ask. Run interactively for approvals, or drop the flag to run without them.",
+            cli.mode()
+        );
+        std::process::exit(2);
+    }
 
     match cli.mode() {
         "once" => {

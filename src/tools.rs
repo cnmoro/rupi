@@ -569,6 +569,12 @@ pub fn execute_tool(tool_call: &ToolCall, ctx: &ToolContext) -> String {
     }
 }
 
+/// How a refused tool call starts its result.
+///
+/// A marker rather than a sentence, so a caller can tell a refusal from a run
+/// without matching prose that may be reworded.
+pub const DENIED_PREFIX: &str = "[User denied execution of";
+
 /// Keep blocking tools and approval callbacks off Tokio's IO workers. The global
 /// permit bounds concurrent filesystem/indexing work across embedded sessions.
 pub async fn execute_tool_async(
@@ -607,7 +613,7 @@ pub async fn execute_tool_async(
         if let Some(approval) = approval {
             let args = serde_json::to_string(&call.arguments).unwrap_or_default();
             if !approval(&call.name, &args) {
-                return format!("[User denied execution of tool '{}']", call.name);
+                return format!("{} tool '{}']", DENIED_PREFIX, call.name);
             }
             // A fused `then_run` is shell execution, so it is approved as shell
             // execution. Approving it under the `edit` label would let a model reach
@@ -3322,6 +3328,38 @@ mod stateful_tool_tests {
         assert!(
             other.todos.snapshot().is_empty(),
             "contexts must stay independent"
+        );
+    }
+}
+
+#[cfg(test)]
+mod approval_contract_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_refused_call_says_so_in_a_shape_a_caller_can_match() {
+        // The interactive mode labels the line `denied` instead of `completed`
+        // by matching this prefix. Reword the sentence without the prefix and a
+        // refused tool call reads as a completed one, on screen and to anything
+        // parsing those lines.
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "echo nope"}),
+            raw_arguments: None,
+        };
+        let refuse: crate::agent::session::ApprovalFn =
+            std::sync::Arc::new(|_name: &str, _args: &str| false);
+        let result = execute_tool_async(call, ToolContext::default(), Some(refuse)).await;
+        assert!(
+            result.starts_with(DENIED_PREFIX),
+            "a refused call did not start with the prefix the display matches: {:?}",
+            result
+        );
+        assert!(
+            !result.contains("nope\n"),
+            "the refused command ran anyway: {:?}",
+            result
         );
     }
 }

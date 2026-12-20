@@ -565,7 +565,12 @@ pub fn signed_in_go() -> Option<bool> {
 }
 
 /// Print what rupi is signed in to.
-pub fn status() {
+/// Report the signed-in account. `false` when there is no usable credential.
+///
+/// The answer is a value rather than only printed text, so a caller that has to
+/// decide — a script, an installer, a page that offers a sign-in button — can
+/// read the exit code instead of parsing a sentence that may be reworded.
+pub fn status() -> bool {
     match read_stored() {
         Some(mut account) => {
             // Ask again rather than trust the file: a subscription starts and
@@ -602,10 +607,20 @@ pub fn status() {
                 crate::config::opencode_gateway_for(&account)
             );
             println!("  stored in {}", display_path());
+            true
         }
         None => match resolve() {
-            Some(_) => println!("not signed in; using the account opencode is signed in to"),
-            None => println!("not signed in. Run `rupi --opencode-login`."),
+            Some(_) => {
+                println!("not signed in; using the account opencode is signed in to");
+                // A usable credential, from opencode's own store rather than
+                // rupi's: a caller asking "can this machine call the gateway"
+                // must hear yes.
+                true
+            }
+            None => {
+                println!("not signed in. Run `rupi --opencode-login`.");
+                false
+            }
         },
     }
 }
