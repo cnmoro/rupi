@@ -31,6 +31,7 @@ async fn main() {
     }
     tools::set_bash_timeout_max(cli.bash_timeout_max);
     tools::set_bash_timeout_default(cli.bash_timeout_default);
+    tools::set_bash_hard_timeout(cli.bash_hard_timeout);
     // Before any session: the system prompt that explains the meter and the line
     // itself read the same flag, so neither can be built without the other.
     rupi::meter::set_enabled(!cli.no_context_meter);

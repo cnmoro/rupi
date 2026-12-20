@@ -84,6 +84,15 @@ pub struct Cli {
     #[arg(long, env = "RUPI_BASH_TIMEOUT_DEFAULT", default_value_t = 30)]
     pub bash_timeout_default: u64,
 
+    /// Absolute ceiling on one bash command, in seconds (0: none)
+    ///
+    /// The two limits above count silence, so a working command is never cut off.
+    /// This one counts duration and does not care what the command is doing. Set
+    /// it only for a command that is never idle and never ends, such as a server
+    /// left in the foreground.
+    #[arg(long, env = "RUPI_BASH_HARD_TIMEOUT", default_value_t = 0)]
+    pub bash_hard_timeout: u64,
+
     /// Stop telling the model how much of its context window the conversation uses.
     ///
     /// The meter is on by default. Turning it off restores the earlier behaviour,

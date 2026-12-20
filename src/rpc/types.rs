@@ -285,7 +285,8 @@ pub enum AgentEvent {
     /// long command was indistinguishable from a hung one.
     ToolExecutionUpdate {
         tool_name: String,
-        /// `stdout` or `stderr`.
+        /// `stdout`, `stderr`, or `status` for the harness reporting that a
+        /// command is still alive while printing nothing.
         stream: String,
         chunk: String,
         timestamp: u64,

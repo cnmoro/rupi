@@ -458,3 +458,112 @@ async fn a_remote_host_puts_the_tool_calls_back_in_single_file() {
     assert!(session.may_batch_tools().await);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Read lines from the daemon until one is not a beat, or the wait runs out.
+///
+/// Returns the beats seen and the line that ended the wait.
+fn collect_until_answer(
+    stdout: std::process::ChildStdout,
+    wait: std::time::Duration,
+) -> (usize, Option<String>) {
+    use std::io::BufRead;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + wait;
+    let mut beats = 0;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return (beats, None);
+        }
+        match rx.recv_timeout(left) {
+            Ok(line) => {
+                let value: serde_json::Value = match serde_json::from_str(&line) {
+                    Ok(value) => value,
+                    Err(_) => return (beats, Some(line)),
+                };
+                if value["heartbeat"].as_bool() == Some(true) {
+                    beats += 1;
+                    continue;
+                }
+                return (beats, Some(line));
+            }
+            Err(_) => return (beats, None),
+        }
+    }
+}
+
+/// Send one request to a fresh daemon and read what comes back.
+fn ask_the_daemon(request: serde_json::Value) -> (usize, Option<String>) {
+    use std::io::Write;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rupi"))
+        .arg("--tool-daemon")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the daemon did not start");
+    let mut stdin = child.stdin.take().expect("no stdin");
+    writeln!(stdin, "{}", request).expect("the daemon did not take the request");
+    stdin.flush().expect("the daemon did not take the request");
+    let stdout = child.stdout.take().expect("no stdout");
+    let seen = collect_until_answer(stdout, std::time::Duration::from_secs(30));
+    let _ = child.kill();
+    let _ = child.wait();
+    seen
+}
+
+#[test]
+fn a_long_remote_call_says_it_is_still_working() {
+    // The agent's deadline counts silence. Without a word from the daemon, a
+    // remote command that honestly takes an hour is a host that has wedged, and
+    // there is no way to tell the two apart from this side.
+    let (beats, answer) = ask_the_daemon(serde_json::json!({
+        "id": "beat-1",
+        "name": "bash",
+        "arguments": { "command": "sleep 7; echo late", "timeout": 30 },
+        "heartbeat": true,
+    }));
+    assert!(
+        beats >= 1,
+        "a call that took seven seconds never said it was working"
+    );
+    let answer = answer.expect("the daemon never answered");
+    assert!(
+        answer.contains("late"),
+        "the answer did not survive the beats: {}",
+        answer
+    );
+    assert!(
+        answer.contains("beat-1"),
+        "the answer lost its id: {}",
+        answer
+    );
+}
+
+#[test]
+fn an_agent_that_did_not_ask_for_beats_gets_none() {
+    // An older agent reads any line as the answer. Sending a beat it did not ask
+    // for would report every slow tool as broken.
+    let (beats, answer) = ask_the_daemon(serde_json::json!({
+        "id": "quiet-1",
+        "name": "bash",
+        "arguments": { "command": "sleep 7; echo late", "timeout": 30 },
+    }));
+    assert_eq!(
+        beats, 0,
+        "an agent that asked for no beats was sent {} ",
+        beats
+    );
+    let answer = answer.expect("the daemon never answered");
+    assert!(answer.contains("late"), "{}", answer);
+}

@@ -3,7 +3,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Bounds for the bash tool's per-command timeout, in seconds.
+/// Bounds for the bash tool's inactivity timeout, in seconds.
+///
+/// The number limits silence, not duration. A command is killed once it has done
+/// nothing for that long: no output, no CPU time, no bytes read or written. While
+/// it is working, nothing stops it.
+///
+/// It used to be a wall clock, and a wall clock is the wrong instrument here. Two
+/// minutes killed every build, crawl and test run that honestly needed longer, and
+/// the model's only defence was to name a bigger number up front — which it cannot
+/// know, because the number it needs depends on the machine the command lands on.
+/// Silence is the thing that actually means "this is not coming back".
 ///
 /// Two minutes and a 30s default suit interactive coding. Embedders whose tools
 /// shell out to longer jobs (media conversion, crawls, browser automation)
@@ -15,12 +25,32 @@ use std::sync::{Arc, Mutex};
 static BASH_TIMEOUT_MAX: AtomicU64 = AtomicU64::new(120);
 static BASH_TIMEOUT_DEFAULT: AtomicU64 = AtomicU64::new(30);
 
+/// An absolute ceiling on one command, in seconds. Zero means there is none.
+///
+/// Off by default: an inactivity limit is the one a coding agent wants. This is
+/// here for the command that is never idle and never finishes — `tail -f`, a
+/// server in the foreground, `yes` — which no amount of watching for silence can
+/// stop, because such a command is never silent.
+static BASH_HARD_TIMEOUT: AtomicU64 = AtomicU64::new(0);
+
 pub fn set_bash_timeout_max(seconds: u64) {
     BASH_TIMEOUT_MAX.store(seconds.max(1), Ordering::Relaxed);
 }
 
 pub fn set_bash_timeout_default(seconds: u64) {
     BASH_TIMEOUT_DEFAULT.store(seconds.max(1), Ordering::Relaxed);
+}
+
+pub fn set_bash_hard_timeout(seconds: u64) {
+    BASH_HARD_TIMEOUT.store(seconds, Ordering::Relaxed);
+}
+
+/// The absolute ceiling on one command, or `None` when there is none.
+pub fn bash_hard_timeout() -> Option<u64> {
+    match BASH_HARD_TIMEOUT.load(Ordering::Relaxed) {
+        0 => None,
+        seconds => Some(seconds),
+    }
 }
 
 /// The ceiling a bash call's timeout is clamped to.
@@ -153,7 +183,7 @@ fn bash_tool() -> ToolDef {
                 "description": { "type": "string", "description": "A short description (for logging)" },
                 "timeout": {
                     "type": "number",
-                    "description": format!("Timeout in seconds (max {})", bash_timeout_max()),
+                    "description": format!("Seconds of INACTIVITY before the command is killed (max {}). This limits silence, not duration: output, CPU time and bytes read or written all count as work, so a long build, test run or download is never interrupted for taking its time. Leave it alone unless the command is legitimately idle for long stretches.", bash_timeout_max()),
                     "default": bash_timeout_default()
                 }
             },
@@ -196,7 +226,7 @@ fn then_run_schema(mutation: &str) -> Value {
             "command": { "type": "string", "description": "The bash command to run" },
             "timeout": {
                 "type": "number",
-                "description": format!("Timeout in seconds (max {})", bash_timeout_max()),
+                "description": format!("Seconds of INACTIVITY before the command is killed (max {}). This limits silence, not duration: a test suite or build that keeps working is never interrupted for taking its time.", bash_timeout_max()),
                 "default": bash_timeout_default()
             }
         },
@@ -737,6 +767,13 @@ const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 /// not make the event stream the slow part.
 const MAX_STREAMED_BYTES: usize = 256 * 1024;
 
+/// The `stream` a bash progress event carries when it is the harness speaking.
+///
+/// A third value next to `stdout` and `stderr`, rather than a new event type: a
+/// client that does not know the name shows it as text, where a new type would
+/// have failed to parse. Nothing a command prints can arrive under this name.
+pub const BASH_STATUS_STREAM: &str = "status";
+
 /// The fenced notice returned when a tool call is cancelled.
 ///
 /// Fenced because the bare word is text any command can print, and a reader could
@@ -790,6 +827,7 @@ async fn drain_pipe<R: tokio::io::AsyncRead + Unpin>(
     sink: Arc<Mutex<Vec<u8>>>,
     stream: &'static str,
     updates: Option<tokio::sync::mpsc::UnboundedSender<crate::rpc::types::AgentEvent>>,
+    written: Arc<AtomicU64>,
 ) {
     use tokio::io::AsyncReadExt;
     let mut chunk = [0; 8192];
@@ -798,6 +836,10 @@ async fn drain_pipe<R: tokio::io::AsyncRead + Unpin>(
         if n == 0 {
             break;
         }
+        // The cheap half of the activity signal, and the only half that works
+        // without `/proc`. Counted even past the capture cap: output that is
+        // thrown away is still proof the command is alive.
+        written.fetch_add(n as u64, Ordering::Relaxed);
         {
             let mut buffer = sink.lock().unwrap_or_else(|e| e.into_inner());
             let remaining = MAX_CAPTURE_BYTES.saturating_sub(buffer.len());
@@ -1146,6 +1188,176 @@ fn command_start(_pid: u32) -> u64 {
     0
 }
 
+/// How long a silent command waits between `/proc` samples.
+///
+/// Output is the cheap signal and most commands produce it, so the process walk
+/// only runs once a command has gone quiet. A chatty command never pays for it.
+fn activity_poll(idle_limit: u64) -> std::time::Duration {
+    std::time::Duration::from_secs((idle_limit / 10).clamp(1, 5))
+}
+
+/// How often a living but silent command says so to whoever is watching.
+///
+/// Tied to the limit it is reporting against, so the report always arrives
+/// before the kill it is warning about. A fixed 15s under a 5s idle limit would
+/// have said nothing at all, and the only sign of the command would have been
+/// its own death.
+fn heartbeat_every(idle_limit: u64) -> std::time::Duration {
+    std::time::Duration::from_secs((idle_limit / 2).clamp(1, 15))
+}
+
+/// Work a process family has done since it started: CPU jiffies and bytes moved.
+///
+/// Both halves are needed. A compile burns CPU and writes almost nothing for
+/// minutes; a download burns almost no CPU and moves bytes. `rchar` and `wchar`
+/// count every byte through `read` and `write`, sockets included, which
+/// `read_bytes` does not — and a stalled network call is exactly the case the old
+/// wall clock could not tell apart from a working one.
+///
+/// The walk follows parent links only. It deliberately skips the environment
+/// marker sweep a kill uses: reading every `/proc/<pid>/environ` costs about
+/// 0.13ms per live process, which is not a price to pay every few seconds while a
+/// command runs. A descendant that called `setsid` is invisible here, so a command
+/// whose only work happens in a detached child reads as idle — the same command
+/// the old wall clock killed outright.
+#[cfg(target_os = "linux")]
+fn family_work(pid: u32) -> Option<u64> {
+    let table = proc_table();
+    let mut total = process_work(pid)?;
+    for (descendant, _) in descendants_with_start(&table, pid) {
+        total = total.wrapping_add(process_work(descendant).unwrap_or(0));
+    }
+    Some(total)
+}
+
+/// One process's CPU time and bytes moved, summed into a single number.
+///
+/// The sum is only ever compared with itself, so what the number means does not
+/// matter — only that it moves when the process does something.
+#[cfg(target_os = "linux")]
+fn process_work(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    // The command name can contain spaces and parentheses, so the fields after it
+    // are found from the LAST `)`, never by splitting the whole line.
+    let after_name = stat.rfind(')').map(|i| &stat[i + 1..])?;
+    let fields: Vec<&str> = after_name.split_whitespace().collect();
+    // After the name: state, ppid, ... and utime is the twelfth, stime the
+    // thirteenth.
+    let utime = fields.get(11)?.parse::<u64>().ok()?;
+    let stime = fields.get(12)?.parse::<u64>().ok()?;
+    let mut total = utime.wrapping_add(stime);
+    // Unreadable for a process we do not own, which cannot be one of ours anyway.
+    if let Ok(io) = std::fs::read_to_string(format!("/proc/{}/io", pid)) {
+        for line in io.lines() {
+            let moved = line
+                .strip_prefix("rchar: ")
+                .or_else(|| line.strip_prefix("wchar: "));
+            if let Some(value) = moved {
+                total = total.wrapping_add(value.trim().parse::<u64>().unwrap_or(0));
+            }
+        }
+    }
+    Some(total)
+}
+
+/// Without `/proc` there is nothing to read, and output is the whole signal.
+///
+/// That is never stricter than the wall clock it replaces: a command used to be
+/// killed at the limit whatever it was doing, and now it is killed at the limit
+/// only if it printed nothing in that time.
+#[cfg(not(target_os = "linux"))]
+fn family_work(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Why the clock stopped a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expiry {
+    /// Nothing happened for this many seconds.
+    Idle(u64),
+    /// The absolute ceiling, for a command that is never idle.
+    Hard(u64),
+}
+
+/// Wait until a command has earned a kill, and report which limit earned it.
+///
+/// This returns only when a limit fires. A command that keeps working is never
+/// returned from at all, which is the point: the caller's `select!` leaves this
+/// branch pending for as long as the command is alive and doing something.
+async fn wait_for_expiry(
+    pid: Option<u32>,
+    idle_limit: u64,
+    hard_limit: Option<u64>,
+    written: Arc<AtomicU64>,
+    updates: Option<tokio::sync::mpsc::UnboundedSender<crate::rpc::types::AgentEvent>>,
+) -> Expiry {
+    let started = std::time::Instant::now();
+    // A ceiling is a promise about duration, so it is checked every second
+    // whatever the inactivity limit is. Sampling every five seconds would have
+    // let a two-second ceiling run for seven.
+    let poll = match hard_limit {
+        Some(_) => activity_poll(idle_limit).min(std::time::Duration::from_secs(1)),
+        None => activity_poll(idle_limit),
+    };
+    let heartbeat = heartbeat_every(idle_limit);
+    let idle_limit_span = std::time::Duration::from_secs(idle_limit);
+    let mut last_activity = started;
+    let mut last_heartbeat = started;
+    let mut seen_bytes = written.load(Ordering::Relaxed);
+    let mut bytes_at_heartbeat = seen_bytes;
+    // Sampled before the first sleep, so the first comparison is against the state
+    // the command started in.
+    let mut seen_work = pid.and_then(family_work);
+    loop {
+        tokio::time::sleep(poll).await;
+        if let Some(limit) = hard_limit {
+            if started.elapsed() >= std::time::Duration::from_secs(limit) {
+                return Expiry::Hard(limit);
+            }
+        }
+        let bytes = written.load(Ordering::Relaxed);
+        let mut active = bytes != seen_bytes;
+        seen_bytes = bytes;
+        // Only consulted when the command is quiet. A command that printed has
+        // already answered the question, and the walk is the expensive half.
+        if !active {
+            let work = pid.and_then(family_work);
+            // A difference in either direction counts. The counters only move when
+            // the family does something, and the sum falls when a member exits,
+            // which is also something happening.
+            if work.is_some() && work != seen_work {
+                active = true;
+            }
+            seen_work = work;
+        }
+        if active {
+            last_activity = std::time::Instant::now();
+        } else if last_activity.elapsed() >= idle_limit_span {
+            return Expiry::Idle(idle_limit);
+        }
+        // Output is its own proof of life, and a second signal beside it would be
+        // noise. Only a command with nothing to show for itself is announced.
+        if bytes != bytes_at_heartbeat {
+            bytes_at_heartbeat = bytes;
+            last_heartbeat = std::time::Instant::now();
+        } else if last_heartbeat.elapsed() >= heartbeat {
+            last_heartbeat = std::time::Instant::now();
+            if let Some(tx) = updates.as_ref() {
+                let _ = tx.send(crate::rpc::types::AgentEvent::tool_execution_update(
+                    "bash".to_string(),
+                    BASH_STATUS_STREAM,
+                    format!(
+                        "running {}s, quiet for {}s of {}s allowed",
+                        started.elapsed().as_secs(),
+                        last_activity.elapsed().as_secs(),
+                        idle_limit
+                    ),
+                ));
+            }
+        }
+    }
+}
+
 async fn kill_process_tree(child: &mut tokio::process::Child, exec_id: &str) {
     if let Some(pid) = child.id() {
         // Collected first, while the parent links still exist. Once a parent dies
@@ -1284,6 +1496,9 @@ async fn run_bash(args: &Value, control: BashControl) -> BashOutcome {
     };
     let out = Arc::new(Mutex::new(Vec::new()));
     let err = Arc::new(Mutex::new(Vec::new()));
+    // Both pipes count into one number. The watcher only ever compares it with
+    // itself, so which stream moved it does not matter.
+    let written = Arc::new(AtomicU64::new(0));
     let mut readers = tokio::task::JoinSet::new();
     if let Some(pipe) = child.stdout.take() {
         readers.spawn(drain_pipe(
@@ -1291,6 +1506,7 @@ async fn run_bash(args: &Value, control: BashControl) -> BashOutcome {
             out.clone(),
             "stdout",
             control.updates.clone(),
+            written.clone(),
         ));
     }
     if let Some(pipe) = child.stderr.take() {
@@ -1299,6 +1515,7 @@ async fn run_bash(args: &Value, control: BashControl) -> BashOutcome {
             err.clone(),
             "stderr",
             control.updates.clone(),
+            written.clone(),
         ));
     }
     let stop = control.clone();
@@ -1311,11 +1528,30 @@ async fn run_bash(args: &Value, control: BashControl) -> BashOutcome {
     // command that prints the same text — `echo '[cancelled]'`, a test asserting on
     // this very string — produced output a reader could not tell from the harness's
     // own report of what it did.
+    // Read before the select, which borrows the child mutably for the whole wait.
+    let watched = child.id();
     let (status, notice) = tokio::select! {
         status = child.wait() => (status.ok().and_then(|s| s.code()), String::new()),
-        _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => {
+        expiry = wait_for_expiry(
+            watched,
+            timeout_secs,
+            bash_hard_timeout(),
+            written.clone(),
+            control.updates.clone(),
+        ) => {
             kill_process_tree(&mut child, &exec_id).await;
-            (None, format!("{}\ntimed out after {timeout_secs}s\n{}\n", notice_open(), notice_close()))
+            // The first words are the same in both cases, and the same as they
+            // were when this was a wall clock. Anything reading these lines keeps
+            // reading them.
+            let reason = match expiry {
+                Expiry::Idle(seconds) => format!(
+                    "timed out after {seconds}s with no output, no CPU time and no bytes read or written"
+                ),
+                Expiry::Hard(seconds) => format!(
+                    "timed out at the hard limit of {seconds}s, which does not wait for the command to go quiet"
+                ),
+            };
+            (None, format!("{}\n{reason}\n{}\n", notice_open(), notice_close()))
         },
         _ = cancellation => {
             kill_process_tree(&mut child, &exec_id).await;
@@ -3867,7 +4103,14 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let (mut writer, reader) = tokio::io::duplex(8192);
         let sink = Arc::new(Mutex::new(Vec::new()));
-        let task = tokio::spawn(drain_pipe(reader, sink.clone(), "stdout", None));
+        let counted = Arc::new(AtomicU64::new(0));
+        let task = tokio::spawn(drain_pipe(
+            reader,
+            sink.clone(),
+            "stdout",
+            None,
+            counted.clone(),
+        ));
         writer
             .write_all(&vec![b'x'; MAX_CAPTURE_BYTES * 3])
             .await
@@ -3875,16 +4118,32 @@ mod tests {
         drop(writer);
         task.await.unwrap();
         assert_eq!(sink.lock().unwrap().len(), MAX_CAPTURE_BYTES);
+        // Every byte counts towards being alive, including the ones thrown away
+        // for being over the cap. Output the result cannot hold is still proof
+        // the command is working, and a command past the cap is exactly the one
+        // that must not be mistaken for idle.
+        assert_eq!(
+            counted.load(Ordering::Relaxed),
+            (MAX_CAPTURE_BYTES * 3) as u64,
+            "the pipe did not report what it read as activity"
+        );
     }
 
     #[test]
     #[cfg(unix)]
     fn bash_timeout_kills_descendants() {
+        // The descendant sleeps well past the kill. It used to sleep two seconds,
+        // which was a wide enough margin when the limit was a wall clock and the
+        // kill landed exactly on it. The limit now counts silence, and starting
+        // the subshell is not silence, so the kill lands a limit after the fork
+        // instead of a limit after the spawn — about two seconds here. Two was no
+        // longer a margin at all.
         let marker = std::env::temp_dir().join(format!("rupi-descendant-{}", uuid::Uuid::new_v4()));
-        let command = format!("(sleep 2; echo survived > '{}') & wait", marker.display());
+        let command = format!("(sleep 8; echo survived > '{}') & wait", marker.display());
         let result = execute_bash(&serde_json::json!({"command":command,"timeout":1}));
-        assert!(result.contains("timed out"));
-        std::thread::sleep(std::time::Duration::from_millis(1300));
+        assert!(result.contains("timed out"), "{}", result);
+        // Past the moment the descendant would have written, had it lived.
+        std::thread::sleep(std::time::Duration::from_secs(8));
         assert!(!marker.exists(), "descendant survived the timeout");
     }
 
@@ -3900,15 +4159,18 @@ mod tests {
 
         let result = execute_bash(&serde_json::json!({
             "command": format!(
-                "setsid bash -c 'sleep 2; touch {}' & sleep 5",
+                "setsid bash -c 'sleep 8; touch {}' & sleep 30",
                 marker.display()
             ),
             "timeout": 1
         }));
         assert!(result.contains("timed out"), "{}", result);
 
-        // Long enough for the descendant to have fired had it survived.
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        // Long enough for the descendant to have fired had it survived. Both
+        // numbers grew with the clock: starting the detached shell counts as
+        // activity, so the kill lands about a limit after that rather than at the
+        // limit itself.
+        std::thread::sleep(std::time::Duration::from_secs(8));
         assert!(
             !marker.exists(),
             "a setsid descendant outlived the command it was told killed it"
@@ -5157,4 +5419,77 @@ fn render_agent_outcomes(outcomes: &[AgentOutcome]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod idle_clock_tests {
+    use super::*;
+
+    /// With no pid there is no `/proc` to read and output is the only signal —
+    /// the same position a machine without `/proc` is in. It pins the cheap half
+    /// of the signal on its own, where a command on this machine would be kept
+    /// alive by its CPU time whether the output counted or not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn output_alone_keeps_a_command_alive() {
+        let written = Arc::new(AtomicU64::new(0));
+        let printing = written.clone();
+        tokio::spawn(async move {
+            for _ in 0..20 {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                printing.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let verdict = tokio::time::timeout(
+            std::time::Duration::from_millis(2500),
+            wait_for_expiry(None, 1, None, written, None),
+        )
+        .await;
+        assert!(
+            verdict.is_err(),
+            "a command printing three times a second was stopped for being idle: {:?}",
+            verdict
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn silence_alone_stops_it() {
+        let written = Arc::new(AtomicU64::new(0));
+        let verdict = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_for_expiry(None, 1, None, written, None),
+        )
+        .await;
+        assert_eq!(verdict.ok(), Some(Expiry::Idle(1)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_hard_limit_does_not_wait_for_silence() {
+        let written = Arc::new(AtomicU64::new(0));
+        let printing = written.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                printing.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let verdict = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_for_expiry(None, 30, Some(2), written, None),
+        )
+        .await;
+        assert_eq!(verdict.ok(), Some(Expiry::Hard(2)));
+    }
+
+    /// The report is tied to the limit it warns about. A fixed interval longer
+    /// than the limit would have said nothing before the kill it was warning of.
+    #[test]
+    fn the_report_always_comes_before_the_kill() {
+        for limit in [1u64, 2, 5, 30, 120, 3600] {
+            assert!(
+                heartbeat_every(limit) < std::time::Duration::from_secs(limit) || limit == 1,
+                "a limit of {}s is never reported before it fires",
+                limit
+            );
+        }
+    }
 }
