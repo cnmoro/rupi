@@ -176,7 +176,6 @@ pub fn spawn_streaming_reader(
     })
 }
 
-#[cfg(unix)]
 /// Hold the terminal in the mode the reader is written for, and give back the
 /// mode that was there before.
 ///
@@ -186,11 +185,13 @@ pub fn spawn_streaming_reader(
 /// mode on, where the kernel holds every byte until the line ends — so a key
 /// that is not part of a line never arrived at all, and Double-Esc, which the
 /// banner offers as the way to cancel, could not work.
+#[cfg(unix)]
 struct TerminalMode {
     fd: libc::c_int,
     previous: Option<libc::termios>,
 }
 
+#[cfg(unix)]
 impl TerminalMode {
     fn byte_at_a_time() -> Self {
         use std::os::unix::io::AsRawFd;
@@ -216,6 +217,7 @@ impl TerminalMode {
     }
 }
 
+#[cfg(unix)]
 impl Drop for TerminalMode {
     fn drop(&mut self) {
         if let Some(before) = self.previous {
