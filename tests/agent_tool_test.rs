@@ -493,3 +493,76 @@ fn a_provider_the_config_does_not_declare_is_refused_by_name() {
         result
     );
 }
+
+#[test]
+fn opencode_status_answers_through_its_exit_code() {
+    // A caller deciding whether to offer a sign-in — a script, an installer, a
+    // page — must be able to ask rather than parse a sentence that may be
+    // reworded. A private HOME makes this machine look signed out.
+    let home = std::env::temp_dir().join(format!("rupi-status-home-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rupi"))
+        .arg("--opencode-status")
+        .env("HOME", &home)
+        // An empty PATH keeps the opencode binary, if this machine has one,
+        // from answering for a store this test is not asking about.
+        .env("PATH", "")
+        .env_remove("OPENCODE_API_KEY")
+        .output()
+        .expect("rupi did not start");
+    let _ = std::fs::remove_dir_all(&home);
+
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        said.contains("not signed in"),
+        "the status did not say it is signed out:\n{}",
+        said
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "signed out exited {:?}, so no caller can tell the two cases apart",
+        output.status.code()
+    );
+}
+
+#[test]
+fn approval_mode_is_refused_where_there_is_nobody_to_ask() {
+    // Accepting --disable-yolo in a mode that cannot prompt leaves the caller
+    // believing a gate is in place while every tool runs unasked. Refusing is
+    // the only answer that does not lie.
+    for mode in ["--rpc", "--raw"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rupi"))
+            .args(["--base-url", "http://127.0.0.1:1/v1"])
+            .args(["--api-key", "k", "--model", "m"])
+            .args([mode, "--disable-yolo"])
+            .output()
+            .expect("rupi did not start");
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(
+            said.contains("no human"),
+            "{} did not say why approvals cannot work:\n{}",
+            mode,
+            said
+        );
+        assert_ne!(
+            output.status.code(),
+            Some(0),
+            "{} started with a safety flag that does nothing",
+            mode
+        );
+    }
+
+    // The one-shot form too: it has an answer to print and nobody to ask.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rupi"))
+        .args(["--base-url", "http://127.0.0.1:1/v1"])
+        .args(["--api-key", "k", "--model", "m"])
+        .args(["--disable-yolo", "-p", "do something"])
+        .output()
+        .expect("rupi did not start");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no human"),
+        "a one-shot run accepted the approval flag"
+    );
+}

@@ -551,7 +551,16 @@ async fn process_prompt(session: &Arc<AgentSession>, initial_input: &str) {
                         } else {
                             args_str
                         };
-                        let _ = writeln!(stdout(), "\n[Tool: {} {}]", tool_name, cmd);
+                        // Not while a human is being asked. This line and the
+                        // approval prompt are written by different tasks, so
+                        // their order is whichever wins the race, and a line
+                        // that lands after the question pushes it up the screen
+                        // — the same repaint hazard the prompt strips control
+                        // bytes to avoid. The prompt already names the tool and
+                        // shows its arguments in full, uncut.
+                        if !approval_owns_stdin {
+                            let _ = writeln!(stdout(), "\n[Tool: {} {}]", tool_name, cmd);
+                        }
                         // A fused command is shell execution and it sorts last in the
                         // serialized arguments, so the line above cuts it off for any
                         // realistic edit. Show it on its own line, before it runs.
@@ -576,7 +585,22 @@ async fn process_prompt(session: &Arc<AgentSession>, initial_input: &str) {
                         } else {
                             result.clone()
                         };
-                        let _ = writeln!(stdout(), "[{} completed]\n---\n{}\n---", tool_name, truncated);
+                        // "completed" is a claim about what happened. A refused
+                        // call ends here too, and calling that completion reads
+                        // as success to a person and to anything parsing these
+                        // lines.
+                        let label = if result.starts_with(crate::tools::DENIED_PREFIX) {
+                            "denied"
+                        } else {
+                            "completed"
+                        };
+                        let _ = writeln!(
+                            stdout(),
+                            "[{} {}]\n---\n{}\n---",
+                            tool_name,
+                            label,
+                            truncated
+                        );
                         let _ = stdout().flush();
                     }
                     Some(AgentEvent::AgentStart { .. }) => {
