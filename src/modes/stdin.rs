@@ -278,10 +278,8 @@ fn read_escape_seq(_stdin: &std::io::Stdin) -> std::io::Result<()> {
                     break;
                 }
             },
-            b'O' => {
-                if a_byte_is_waiting(60) {
-                    let _ = read_terminal_byte(&mut byte)?;
-                }
+            b'O' if a_byte_is_waiting(60) => {
+                let _ = read_terminal_byte(&mut byte)?;
             }
             _ => {}
         }
