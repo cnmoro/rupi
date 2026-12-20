@@ -25,7 +25,21 @@ struct ToolRequest {
     name: String,
     #[serde(default)]
     arguments: serde_json::Value,
+    /// Whether the agent wants to be told the call is still working.
+    ///
+    /// Absent in a request from an older agent, and then nothing is sent: that
+    /// agent would read a beat as the answer and report the tool as broken.
+    #[serde(default)]
+    heartbeat: bool,
 }
+
+/// How often a running call reports that it is still running.
+///
+/// Shorter than the agent's own deadline by a wide margin. One beat lost to a
+/// slow link must not be enough to end the call. It costs one short line per
+/// interval per call in flight, and calls are serialized, so the traffic is
+/// nothing next to a tool result.
+const HEARTBEAT_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Serve tool calls on stdin and stdout until stdin closes.
 pub async fn serve_stdio() {
@@ -42,7 +56,27 @@ pub async fn serve_stdio() {
             continue;
         }
         let answer = match serde_json::from_str::<ToolRequest>(line) {
-            Ok(request) => handle(request, &context).await,
+            Ok(request) => {
+                let beating = request.heartbeat;
+                let id = request.id.clone();
+                let mut call = std::pin::pin!(handle(request, &context));
+                // One task owns stdout, so a beat can never land inside the
+                // answer. A second writer would have had to be locked against
+                // this one.
+                loop {
+                    tokio::select! {
+                        answer = &mut call => break answer,
+                        _ = tokio::time::sleep(HEARTBEAT_EVERY), if beating => {
+                            let beat = serde_json::json!({ "id": id, "heartbeat": true });
+                            let encoded = crate::rpc::jsonl::serialize_json_line(&beat);
+                            // A failed beat is not worth ending the call for. The
+                            // answer's own write finds the broken pipe.
+                            let _ = stdout.write_all(encoded.as_bytes()).await;
+                            let _ = stdout.flush().await;
+                        }
+                    }
+                }
+            }
             // A malformed line gets an answer too. Silence would leave the agent
             // waiting for a response that is never coming.
             Err(e) => serde_json::json!({

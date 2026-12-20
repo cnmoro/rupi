@@ -597,6 +597,15 @@ async fn process_prompt(session: &Arc<AgentSession>, initial_input: &str) -> Vec
                         }
                         let _ = stdout().flush();
                     }
+                    Some(AgentEvent::ToolExecutionUpdate { stream, chunk, .. })
+                        if stream == crate::tools::BASH_STATUS_STREAM =>
+                    {
+                        // The only progress event the terminal prints. A command
+                        // may now run for as long as it keeps working, and a
+                        // silent hour looked exactly like a hung agent.
+                        let _ = writeln!(stdout(), "[bash: {}]", chunk.trim());
+                        let _ = stdout().flush();
+                    }
                     Some(AgentEvent::ToolExecutionStart { tool_name, arguments, .. }) => {
                         let args_str = serde_json::to_string(&arguments).unwrap_or_default();
                         let cmd = if args_str.len() > 120 {

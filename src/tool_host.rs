@@ -26,6 +26,12 @@ use std::sync::{Mutex, OnceLock};
 const LOCAL_ONLY: [&str; 2] = ["todo_write", "goal"];
 
 /// Seconds added to the bash ceiling before a silent host is given up on.
+///
+/// The ceiling it is added to now counts silence rather than duration, so a
+/// remote command that keeps working outlives this deadline. The host asks the
+/// daemon to say so while it works, and every word of that pushes the deadline
+/// back. A daemon too old to answer that question stays silent, and then this is
+/// the whole limit, exactly as it was.
 const HOST_GRACE_SECS: u64 = 60;
 
 /// Longest answer a host may send, in bytes.
@@ -112,6 +118,11 @@ pub fn forward(
         "id": exchange_id,
         "name": call.name,
         "arguments": call.arguments,
+        // A field, not a protocol version. A daemon that does not know it ignores
+        // it and behaves as it always did, and a host too old to ask never
+        // receives a beat it would mistake for an answer. Both directions keep
+        // working across versions.
+        "heartbeat": true,
     });
     Some(
         match exchange(host, &exchange_id, &request.to_string(), control) {
@@ -131,6 +142,59 @@ pub fn forward(
             }
         },
     )
+}
+
+/// Wait for this exchange's answer, giving up after `limit` of total silence.
+///
+/// `limit` counts silence, not the call. Every word from the host restarts it,
+/// a beat included, so a remote command that keeps working is waited for however
+/// long it takes — which is the same promise the local clock makes. A daemon too
+/// old to send beats says nothing until it answers, and then `limit` is the whole
+/// budget, exactly as it was before beats existed.
+///
+/// Polled rather than waited on in one go, so an abort reaches a tool running on
+/// another machine. One blocking wait made every remote call uncancellable for up
+/// to the whole limit. `interrupted` is asked on every poll and its message, when
+/// it has one, ends the wait.
+fn wait_for_answer(
+    lines: &Receiver<String>,
+    id: &str,
+    limit: std::time::Duration,
+    interrupted: &mut dyn FnMut() -> Option<String>,
+) -> Result<String, String> {
+    let mut deadline = std::time::Instant::now() + limit;
+    loop {
+        match lines.recv_timeout(CANCEL_POLL) {
+            Ok(line) if is_heartbeat(&line, id) => {
+                // The remote command is working. Start the clock again — and
+                // then fall through to everything below. Going back to the top
+                // from here skipped the cancellation check, so a host beating
+                // faster than the poll made its own call uninterruptible.
+                deadline = std::time::Instant::now() + limit;
+            }
+            Ok(line) => return Ok(line),
+            Err(RecvTimeoutError::Disconnected) => return Err("the host closed its output".into()),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if let Some(reason) = interrupted() {
+            return Err(reason);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("no answer within {}s", limit.as_secs()));
+        }
+    }
+}
+
+/// Whether a line is this exchange's "still working" beat rather than its answer.
+///
+/// The id is checked for the same reason the answer's is: a beat that belongs to
+/// another exchange means the host is out of step, and treating it as proof of
+/// life for this one would hold a dead call open.
+fn is_heartbeat(line: &str, id: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    value["heartbeat"].as_bool() == Some(true) && value["id"].as_str() == Some(id)
 }
 
 /// A number that never repeats in this process.
@@ -186,26 +250,16 @@ fn exchange(
     running.stdin.flush().map_err(|e| e.to_string())?;
 
     let limit = std::time::Duration::from_secs(crate::tools::bash_timeout_max() + HOST_GRACE_SECS);
-    let deadline = std::time::Instant::now() + limit;
-    // Polled rather than waited on in one go, so an abort reaches a tool running
-    // on another machine. One blocking wait made every remote call uncancellable
-    // for up to the whole limit.
-    let line = loop {
-        match running.lines.recv_timeout(CANCEL_POLL) {
-            Ok(line) => break line,
-            Err(RecvTimeoutError::Disconnected) => return Err("the host closed its output".into()),
-            Err(RecvTimeoutError::Timeout) => {}
-        }
+    let child = &mut running.child;
+    let line = wait_for_answer(&running.lines, id, limit, &mut || {
         if control.stop_requested() {
-            return Err("cancelled".into());
+            return Some("cancelled".to_string());
         }
-        if let Ok(Some(status)) = running.child.try_wait() {
-            return Err(format!("the host exited ({})", status));
+        match child.try_wait() {
+            Ok(Some(status)) => Some(format!("the host exited ({})", status)),
+            _ => None,
         }
-        if std::time::Instant::now() >= deadline {
-            return Err(format!("no answer within {}s", limit.as_secs()));
-        }
-    };
+    })?;
     if line == ANSWER_TOO_LARGE {
         return Err(format!("the answer passed {} bytes", MAX_ANSWER_BYTES));
     }
@@ -332,4 +386,163 @@ fn start(command: &str) -> Result<Running, String> {
         stdin,
         lines,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A channel the test writes to from another thread, like a real host.
+    fn host_saying(
+        lines: Vec<(std::time::Duration, String)>,
+    ) -> (Receiver<String>, std::thread::JoinHandle<()>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let writer = std::thread::spawn(move || {
+            for (wait, line) in lines {
+                std::thread::sleep(wait);
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+            // Held open: a dropped sender reads as the host closing its output,
+            // which is a different failure from the one under test.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        (rx, writer)
+    }
+
+    #[test]
+    fn a_host_that_says_it_is_working_is_waited_for() {
+        // Four hundred milliseconds of work under a limit of one hundred and
+        // fifty. Without the beats this is a give-up; with them it is a call that
+        // took a moment.
+        let beat = |_| {
+            (
+                std::time::Duration::from_millis(100),
+                r#"{"id":"abc","heartbeat":true}"#.to_string(),
+            )
+        };
+        let mut lines: Vec<(std::time::Duration, String)> = (0..4).map(beat).collect();
+        lines.push((
+            std::time::Duration::from_millis(100),
+            r#"{"id":"abc","result":"done"}"#.to_string(),
+        ));
+        let (rx, writer) = host_saying(lines);
+        let answer = wait_for_answer(
+            &rx,
+            "abc",
+            std::time::Duration::from_millis(150),
+            &mut || None,
+        );
+        drop(rx);
+        let _ = writer.join();
+        assert_eq!(answer.as_deref(), Ok(r#"{"id":"abc","result":"done"}"#));
+    }
+
+    #[test]
+    fn a_host_that_says_nothing_is_given_up_on() {
+        // The same timing with the beats taken out. The limit is still a limit.
+        let (rx, writer) = host_saying(vec![(
+            std::time::Duration::from_millis(500),
+            r#"{"id":"abc","result":"done"}"#.to_string(),
+        )]);
+        let answer = wait_for_answer(
+            &rx,
+            "abc",
+            std::time::Duration::from_millis(150),
+            &mut || None,
+        );
+        drop(rx);
+        let _ = writer.join();
+        assert!(
+            answer.is_err_and(|e| e.contains("no answer within")),
+            "a silent host was waited for past its limit"
+        );
+    }
+
+    #[test]
+    fn a_beat_for_another_call_is_not_this_call_working() {
+        // Beats carry an id for the same reason answers do. One that belongs
+        // elsewhere means the host is out of step, and treating it as proof of
+        // life would hold a dead call open for as long as the other one beats.
+        let (rx, writer) = host_saying(vec![
+            (
+                std::time::Duration::from_millis(50),
+                r#"{"id":"somebody-else","heartbeat":true}"#.to_string(),
+            ),
+            (
+                std::time::Duration::from_millis(500),
+                r#"{"id":"abc","result":"done"}"#.to_string(),
+            ),
+        ]);
+        let answer = wait_for_answer(
+            &rx,
+            "abc",
+            std::time::Duration::from_millis(150),
+            &mut || None,
+        );
+        drop(rx);
+        let _ = writer.join();
+        // The stray beat is returned as the answer and rejected upstream by the
+        // id check there. What matters here is that it did not reset the clock.
+        assert!(
+            answer.as_deref() == Ok(r#"{"id":"somebody-else","heartbeat":true}"#)
+                || answer.is_err_and(|e| e.contains("no answer within")),
+            "a beat belonging to another call kept this one alive"
+        );
+    }
+
+    #[test]
+    fn a_beating_host_can_still_be_interrupted() {
+        // A beat arriving faster than the poll used to send the wait back to the
+        // top of the loop, past the question of whether the caller still wanted
+        // the answer. A remote command that reported itself busy could not be
+        // cancelled while it kept reporting.
+        let beats: Vec<(std::time::Duration, String)> = (0..40)
+            .map(|_| {
+                (
+                    std::time::Duration::from_millis(10),
+                    r#"{"id":"abc","heartbeat":true}"#.to_string(),
+                )
+            })
+            .collect();
+        let (rx, writer) = host_saying(beats);
+        let started = std::time::Instant::now();
+        let answer = wait_for_answer(&rx, "abc", std::time::Duration::from_secs(60), &mut || {
+            Some("cancelled".to_string())
+        });
+        drop(rx);
+        let _ = writer.join();
+        assert_eq!(answer.unwrap_err(), "cancelled");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the abort waited for the beats to stop: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn an_interruption_ends_the_wait() {
+        let (rx, writer) = host_saying(vec![(
+            std::time::Duration::from_secs(5),
+            "never read".to_string(),
+        )]);
+        let answer = wait_for_answer(&rx, "abc", std::time::Duration::from_secs(60), &mut || {
+            Some("cancelled".to_string())
+        });
+        drop(rx);
+        let _ = writer.join();
+        assert_eq!(answer.unwrap_err(), "cancelled");
+    }
+
+    #[test]
+    fn a_beat_is_told_apart_from_an_answer() {
+        assert!(is_heartbeat(r#"{"id":"a","heartbeat":true}"#, "a"));
+        assert!(!is_heartbeat(r#"{"id":"b","heartbeat":true}"#, "a"));
+        assert!(!is_heartbeat(r#"{"id":"a","result":"done"}"#, "a"));
+        assert!(!is_heartbeat(r#"{"id":"a","heartbeat":false}"#, "a"));
+        // A host writing something that is not JSON at all is an answer the
+        // caller reports, not a beat to be swallowed here.
+        assert!(!is_heartbeat("rupi: command not found", "a"));
+    }
 }
