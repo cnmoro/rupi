@@ -1206,6 +1206,16 @@ fn heartbeat_every(idle_limit: u64) -> std::time::Duration {
     std::time::Duration::from_secs((idle_limit / 2).clamp(1, 15))
 }
 
+/// A byte count as a person reads it.
+fn human_bytes(bytes: u64) -> String {
+    match bytes {
+        0 => "nothing".to_string(),
+        n if n < 1024 => format!("{n} B"),
+        n if n < 1024 * 1024 => format!("{:.0} KiB", n as f64 / 1024.0),
+        n => format!("{:.1} MiB", n as f64 / (1024.0 * 1024.0)),
+    }
+}
+
 /// Work a process family has done since it started: CPU jiffies and bytes moved.
 ///
 /// Both halves are needed. A compile burns CPU and writes almost nothing for
@@ -1304,7 +1314,6 @@ async fn wait_for_expiry(
     let mut last_activity = started;
     let mut last_heartbeat = started;
     let mut seen_bytes = written.load(Ordering::Relaxed);
-    let mut bytes_at_heartbeat = seen_bytes;
     // Sampled before the first sleep, so the first comparison is against the state
     // the command started in.
     let mut seen_work = pid.and_then(family_work);
@@ -1335,21 +1344,27 @@ async fn wait_for_expiry(
         } else if last_activity.elapsed() >= idle_limit_span {
             return Expiry::Idle(idle_limit);
         }
-        // Output is its own proof of life, and a second signal beside it would be
-        // noise. Only a command with nothing to show for itself is announced.
-        if bytes != bytes_at_heartbeat {
-            bytes_at_heartbeat = bytes;
+        // Said whatever the command is doing, including while it pours out
+        // text.
+        //
+        // Output was taken as proof of life on its own, and that is only true
+        // where output is shown. The terminal does not show it: a command's
+        // stdout reaches the event stream and the result, and nothing prints it
+        // between `[Tool: bash ...]` and `[bash completed]`. So a loud command —
+        // a build, an ffmpeg run — looked exactly as dead as a silent one, and
+        // now it can look that way for an hour.
+        if last_heartbeat.elapsed() >= heartbeat {
             last_heartbeat = std::time::Instant::now();
-        } else if last_heartbeat.elapsed() >= heartbeat {
-            last_heartbeat = std::time::Instant::now();
+            let quiet = last_activity.elapsed().as_secs();
             if let Some(tx) = updates.as_ref() {
                 let _ = tx.send(crate::rpc::types::AgentEvent::tool_execution_update(
                     "bash".to_string(),
                     BASH_STATUS_STREAM,
                     format!(
-                        "running {}s, quiet for {}s of {}s allowed",
+                        "running {}s, {} out, quiet for {}s of {}s allowed",
                         started.elapsed().as_secs(),
-                        last_activity.elapsed().as_secs(),
+                        human_bytes(bytes),
+                        quiet,
                         idle_limit
                     ),
                 ));

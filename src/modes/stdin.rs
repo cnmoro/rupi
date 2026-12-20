@@ -54,6 +54,20 @@ pub fn spawn_streaming_reader(
         let mut buf: Vec<u8> = Vec::new();
         let mut last_esc = std::time::Instant::now();
         let mut esc_count = 0;
+        // A byte already read but not yet acted on.
+        //
+        // Reading the rest of an escape sequence means reading one byte past the
+        // Escape to find out what sort of sequence it is. When that byte is
+        // another Escape it belongs to nobody but the next pass of this loop, and
+        // swallowing it is what stopped Double-Esc from cancelling whenever both
+        // presses arrived in one write — a browser terminal, a paste, anything
+        // that is not a person's fingers. Measured: two Escapes 135ms apart
+        // cancelled, the same two in one write did nothing.
+        //
+        // Taken before the poll, never after. A byte already in hand is not a
+        // reason to wait for another one, and taking it after the read would
+        // have thrown the freshly read byte away.
+        let mut pending: Option<u8> = None;
 
         // Set once `stop` is seen with a line still being typed.
         let mut finishing: Option<std::time::Instant> = None;
@@ -93,7 +107,7 @@ pub fn spawn_streaming_reader(
             // handle, and that platform has no fix here worth the risk of
             // breaking its build.
             #[cfg(unix)]
-            {
+            if pending.is_none() {
                 use std::os::fd::AsRawFd;
                 let mut fds = libc::pollfd {
                     fd: std::io::stdin().as_raw_fd(),
@@ -114,62 +128,67 @@ pub fn spawn_streaming_reader(
                     break;
                 }
             }
-            let mut byte = [0u8; 1];
-            match read_terminal_byte(&mut byte) {
-                Ok(0) => {
-                    let _ = tx.send(EOF_SIG.to_string());
-                    break;
-                }
-                Err(_) => break,
-                Ok(_) => {
-                    let b = byte[0];
-                    match b {
-                        0x1b => {
-                            let now = std::time::Instant::now();
-                            if now.duration_since(last_esc) < std::time::Duration::from_millis(500)
-                                && esc_count >= 1
-                            {
-                                let _ = tx.send(CANCEL_LOOP_SIG.to_string());
-                                esc_count = 0;
-                                buf.clear();
-                                continue;
-                            }
-                            esc_count += 1;
-                            last_esc = now;
-                            let _ = read_escape_seq(&stdin);
-                        }
-                        b'\n' | b'\r' => {
-                            if !buf.is_empty() {
-                                let line = String::from_utf8_lossy(&buf).trim().to_string();
-                                if !line.is_empty() {
-                                    let _ = tx.send(line);
-                                }
-                            }
-                            buf.clear();
-                            esc_count = 0;
-                            // The line is whole and sent. If the turn ended
-                            // while it was being typed, this is the moment to
-                            // leave.
-                            if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                                break;
-                            }
-                        }
-                        0x04 => {
+            let b = match pending.take() {
+                Some(held) => held,
+                None => {
+                    let mut byte = [0u8; 1];
+                    match read_terminal_byte(&mut byte) {
+                        Ok(0) => {
                             let _ = tx.send(EOF_SIG.to_string());
-                            buf.clear();
+                            break;
                         }
-                        0x7f | 0x08 => {
-                            buf.pop();
-                            // Erase the character on screen (terminal might be in raw mode)
-                            let _ = std::io::stdout().write_all(b"\x08 \x08");
-                            let _ = std::io::stdout().flush();
-                            esc_count = 0;
-                        }
-                        _ => {
-                            buf.push(b);
-                            esc_count = 0;
+                        Err(_) => break,
+                        Ok(_) => byte[0],
+                    }
+                }
+            };
+            match b {
+                0x1b => {
+                    let now = std::time::Instant::now();
+                    if now.duration_since(last_esc) < std::time::Duration::from_millis(500)
+                        && esc_count >= 1
+                    {
+                        let _ = tx.send(CANCEL_LOOP_SIG.to_string());
+                        esc_count = 0;
+                        buf.clear();
+                        continue;
+                    }
+                    esc_count += 1;
+                    last_esc = now;
+                    // Whatever it read and could not use comes back
+                    // here instead of being dropped.
+                    pending = read_escape_seq(&stdin).unwrap_or(None);
+                }
+                b'\n' | b'\r' => {
+                    if !buf.is_empty() {
+                        let line = String::from_utf8_lossy(&buf).trim().to_string();
+                        if !line.is_empty() {
+                            let _ = tx.send(line);
                         }
                     }
+                    buf.clear();
+                    esc_count = 0;
+                    // The line is whole and sent. If the turn ended
+                    // while it was being typed, this is the moment to
+                    // leave.
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                }
+                0x04 => {
+                    let _ = tx.send(EOF_SIG.to_string());
+                    buf.clear();
+                }
+                0x7f | 0x08 => {
+                    buf.pop();
+                    // Erase the character on screen (terminal might be in raw mode)
+                    let _ = std::io::stdout().write_all(b"\x08 \x08");
+                    let _ = std::io::stdout().flush();
+                    esc_count = 0;
+                }
+                _ => {
+                    buf.push(b);
+                    esc_count = 0;
                 }
             }
         }
@@ -261,7 +280,15 @@ fn a_byte_is_waiting(ms: libc::c_int) -> bool {
     unsafe { libc::poll(&mut fds, 1, ms) > 0 }
 }
 
-fn read_escape_seq(_stdin: &std::io::Stdin) -> std::io::Result<()> {
+/// Read the rest of an escape sequence, and give back what was not part of it.
+///
+/// `Some(byte)` is a byte read here that starts something else. Only an Escape
+/// comes back: it is the second press of Double-Esc, and reading it to find out
+/// what followed the first press is not the same as consuming it. Waiting for a
+/// gap instead of handing it back is what made cancelling depend on how fast the
+/// two presses arrived — a person's two presses are 135ms apart and worked, a
+/// terminal driven by a program sends both in one write and nothing happened.
+fn read_escape_seq(_stdin: &std::io::Stdin) -> std::io::Result<Option<u8>> {
     let mut byte = [0u8; 1];
     // The rest of an escape sequence follows at once. Waiting any longer than
     // that would eat the next key — a second Escape, which is how the loop is
@@ -269,7 +296,10 @@ fn read_escape_seq(_stdin: &std::io::Stdin) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         if !a_byte_is_waiting(60) || read_terminal_byte(&mut byte)? == 0 {
-            return Ok(());
+            return Ok(None);
+        }
+        if byte[0] == 0x1b {
+            return Ok(Some(byte[0]));
         }
         match byte[0] {
             b'[' => loop {
@@ -291,6 +321,9 @@ fn read_escape_seq(_stdin: &std::io::Stdin) -> std::io::Result<()> {
         use std::io::Read;
         let mut handle = _stdin.lock();
         handle.read_exact(&mut byte)?;
+        if byte[0] == 0x1b {
+            return Ok(Some(byte[0]));
+        }
         match byte[0] {
             b'[' => loop {
                 handle.read_exact(&mut byte)?;
@@ -304,5 +337,5 @@ fn read_escape_seq(_stdin: &std::io::Stdin) -> std::io::Result<()> {
             _ => {}
         }
     }
-    Ok(())
+    Ok(None)
 }

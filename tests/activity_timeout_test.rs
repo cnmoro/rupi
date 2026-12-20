@@ -174,31 +174,43 @@ async fn a_silent_command_says_it_is_still_alive() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_command_that_prints_is_not_also_announced() {
+async fn a_command_that_prints_also_says_it_is_alive() {
     let _turn = turn().lock().await;
     quiet_sessions();
-    // Output is its own proof of life. A second signal beside it is noise.
+    // Output was taken as proof of life on its own. It is not, because nothing
+    // prints it: a command's stdout reaches the event stream and the result,
+    // and the terminal shows nothing between `[Tool: bash ...]` and
+    // `[bash completed]`. A loud build looked exactly as dead as a silent one.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let context = ToolContext::new();
     *context.updates.lock().unwrap() = Some(tx);
     let _ = execute_tool_async(
-        bash("for i in 1 2 3 4 5 6; do echo tick; sleep 0.5; done", 4),
+        bash("for i in $(seq 1 12); do echo tick; sleep 0.5; done", 8),
         context,
         None,
     )
     .await;
 
-    let mut said_alive = 0;
+    let mut said_alive = Vec::new();
     while let Ok(event) = rx.try_recv() {
-        if let rupi::rpc::types::AgentEvent::ToolExecutionUpdate { stream, .. } = event {
+        if let rupi::rpc::types::AgentEvent::ToolExecutionUpdate { stream, chunk, .. } = event {
             if stream == rupi::tools::BASH_STATUS_STREAM {
-                said_alive += 1;
+                said_alive.push(chunk);
             }
         }
     }
-    assert_eq!(
-        said_alive, 0,
-        "a command that printed every half second was also announced as quiet"
+    assert!(
+        !said_alive.is_empty(),
+        "a command printing for six seconds never said it was alive"
+    );
+    // And it says how much it has produced, which is the difference between
+    // "still running" and "still running and getting somewhere".
+    assert!(
+        said_alive
+            .iter()
+            .any(|said| said.contains("B out,") || said.contains("nothing out,")),
+        "the report does not say what the command has produced: {:?}",
+        said_alive
     );
 }
 

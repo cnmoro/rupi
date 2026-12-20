@@ -76,11 +76,15 @@ pub struct Cli {
     )]
     pub prune_sessions: Option<PruneAfter>,
 
-    /// Ceiling for the bash tool's per-command timeout, in seconds
+    /// Ceiling for the bash tool's inactivity limit, in seconds
+    ///
+    /// The limit counts silence, not duration: a command is killed once it has
+    /// gone this long with no output, no CPU time and no bytes read or written.
+    /// Nothing stops a command that is working.
     #[arg(long, env = "RUPI_BASH_TIMEOUT_MAX", default_value_t = 120)]
     pub bash_timeout_max: u64,
 
-    /// Timeout applied when the model does not ask for one, in seconds
+    /// Inactivity limit used when the model does not ask for one, in seconds
     #[arg(long, env = "RUPI_BASH_TIMEOUT_DEFAULT", default_value_t = 30)]
     pub bash_timeout_default: u64,
 
