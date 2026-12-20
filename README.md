@@ -243,8 +243,12 @@ A REPL for a person at a keyboard. It runs the same engine as RPC mode, so it is
 
 - **Press Enter** → queues as **follow-up**: the message is saved and processed after the current response finishes.
 - **`/steer <message>`** → **interrupts immediately**: the agent receives your message right away and pivots.
+- **A slash command** → runs as a command, not as a message to the model. A command typed while a turn is running waits for that turn and then runs; `/stop` and `/steer` act at once, because they act on the turn itself.
+- **Double-Esc** → cancels a running loop.
 
-Commands: `/goal <desc>`, `/models`, `/thinking`, `/btw <question>`, `/rewind`, `/model <name>`, `/compact`, `/steer <message>`, `/loop <prompt>`, `/stop`, `/session`. With `--disable-yolo`, typing while the agent works is unavailable: the approval prompt needs the terminal, and two readers on one terminal means the prompt never receives your answer. Exit with `Ctrl+D`, `/exit`, `/quit`, or `exit`. Use `/session` to show the current session ID.
+An empty line at the prompt redraws the prompt. Only `Ctrl+D`, `/exit`, `/quit` or `exit` end the session.
+
+Commands: `/goal <desc>`, `/models`, `/thinking`, `/btw <question>`, `/rewind`, `/model <name>`, `/compact`, `/steer <message>`, `/loop <prompt>`, `/stop`, `/session`. Typed input reaches rupi whether it is typed key by key or arrives all at once, which is what a terminal in a browser sends. With `--disable-yolo`, typing while the agent works is unavailable: the approval prompt needs the terminal, and two readers on one terminal means the prompt never receives your answer. Exit with `Ctrl+D`, `/exit`, `/quit`, or `exit`. Use `/session` to show the current session ID.
 
 ### Loop mode — `set_loop` over RPC, `/loop <prompt>` interactively
 

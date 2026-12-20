@@ -280,3 +280,58 @@ fn a_headless_run_takes_no_checkpoints() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_command_typed_the_instant_the_answer_lands_still_runs_as_a_command() {
+    // The harder case, and the one that happens: the answer reaches the screen
+    // before the turn is marked done, so a person who reads it and types at
+    // once is typing while the streaming reader is still live.
+    //
+    // Three things went wrong there. The reader stopped mid-line and threw away
+    // what it had buffered, so `/thinking` arrived as `/thin` and `king`. A
+    // whole line was queued as a follow-up prompt and sent to the model. And
+    // the channel was read before the reader had finished the line, so the line
+    // landed nowhere at all. Measured against the published v0.24.1: a command
+    // typed at that moment ran as a command once in fifteen tries.
+    let (base_url, _seen) = serve("done");
+    let dir = workdir("instant-command");
+    let transcript = interact(
+        &base_url,
+        &dir,
+        // No delay: the second line is written straight after the first.
+        &[("say something", 0), ("/thinking", 2000), ("/exit", 800)],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        transcript.contains("Reasoning effort:"),
+        "the command did not run:\n{}",
+        transcript
+    );
+    assert!(
+        !transcript.contains("[queued]"),
+        "the command was sent to the model as a follow-up prompt:\n{}",
+        transcript
+    );
+}
+
+#[test]
+fn an_empty_line_is_a_line_and_not_the_end_of_the_session() {
+    // Enter at an empty prompt went through the same door as Ctrl+D and ended
+    // the session. On a terminal driven through a browser that reads as the
+    // page dropping the person mid-task.
+    let (base_url, _seen) = serve("done");
+    let dir = workdir("empty-line");
+    let transcript = interact(
+        &base_url,
+        &dir,
+        &[("", 300), ("", 300), ("/thinking", 1200), ("/exit", 800)],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        transcript.contains("Reasoning effort:"),
+        "the session ended on an empty line, so the command never ran:\n{}",
+        transcript
+    );
+}

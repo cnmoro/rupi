@@ -17,8 +17,9 @@ pub async fn run_raw(session: Arc<AgentSession>) {
             .flatten();
 
         let line = match line {
+            Some(l) if l.trim().is_empty() => continue,
             Some(l) => l,
-            None => break,
+            None => break, // Ctrl+D
         };
 
         if line == "exit" || line == "/exit" || line == "/quit" || line == EOF_SIG {
