@@ -397,3 +397,63 @@ fn double_escape_cancels_while_the_model_is_still_thinking() {
         seen
     );
 }
+
+#[test]
+fn double_escape_cancels_when_both_presses_arrive_at_once() {
+    // The same gesture, delivered the way a program delivers it.
+    //
+    // A person's two presses are a tenth of a second apart and each is its own
+    // write. A browser terminal, a paste, or anything scripted sends both bytes
+    // in one write — and then reading one byte past the first Escape, to find
+    // out what sort of sequence it begins, read the second Escape and threw it
+    // away. Cancelling worked at 135ms between presses and did nothing at zero,
+    // which is not a property anyone would guess from the banner.
+    let base_url = serve_after("pronto", 3000);
+    let dir = std::env::temp_dir().join(format!("rupi-pty-escburst-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let args: Vec<String> = vec![
+        "--sessions-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--base-url".into(),
+        base_url,
+        "--api-key".into(),
+        "k".into(),
+        "--model".into(),
+        "m".into(),
+    ];
+    let (master, pid) = spawn_on_a_terminal(&args);
+
+    let mut seen = String::new();
+    read_for(&master, &mut seen, 2000);
+    write_line(&master, "say something");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !seen.contains("[running...]") && std::time::Instant::now() < deadline {
+        read_for(&master, &mut seen, 5);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    // Both Escapes in one write. No gap at all.
+    unsafe {
+        let two = [0x1bu8, 0x1bu8];
+        libc::write(master.as_raw_fd(), two.as_ptr() as *const libc::c_void, 2);
+    }
+    read_for(&master, &mut seen, 3000);
+
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        let mut status = 0;
+        libc::waitpid(pid, &mut status, 0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        seen.contains("[loop cancelled]"),
+        "Double-Esc in one write did not cancel:\n{:?}",
+        seen
+    );
+    assert!(
+        !seen.contains("pronto"),
+        "the cancel only landed after the answer arrived:\n{:?}",
+        seen
+    );
+}
