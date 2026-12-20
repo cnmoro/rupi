@@ -59,6 +59,7 @@ pub async fn run_interactive(session: Arc<AgentSession>) {
             .flatten();
 
         let line = match line {
+            Some(l) if l.trim().is_empty() => continue,
             Some(l) => l,
             None => break, // Ctrl+D
         };
@@ -79,7 +80,20 @@ pub async fn run_interactive(session: Arc<AgentSession>) {
             CommandAction::Continue => continue,
             CommandAction::Break => break,
             CommandAction::Prompt(prompt_line) => {
-                process_prompt(&session, &prompt_line).await;
+                let held = process_prompt(&session, &prompt_line).await;
+                for command in held {
+                    match handle_command(&session, &command).await {
+                        CommandAction::Break => return,
+                        // A held command that itself asks for a turn is run as
+                        // one, and anything it holds in turn is dropped: a
+                        // chain of commands feeding each other prompts is not
+                        // something a person typed.
+                        CommandAction::Prompt(line) => {
+                            let _ = process_prompt(&session, &line).await;
+                        }
+                        CommandAction::Continue => {}
+                    }
+                }
             }
         }
     }
@@ -428,7 +442,12 @@ async fn handle_command(session: &Arc<AgentSession>, line: &str) -> CommandActio
     CommandAction::Prompt(line.to_string())
 }
 
-async fn process_prompt(session: &Arc<AgentSession>, initial_input: &str) {
+/// Run one turn, and hand back any commands typed while it ran.
+///
+/// They are returned rather than run here: running a command from inside the
+/// turn's own event loop would re-enter the dispatcher while this turn still
+/// owns the terminal.
+async fn process_prompt(session: &Arc<AgentSession>, initial_input: &str) -> Vec<String> {
     // Opened before the turn, holding the length of the conversation as it
     // stood, which is what a conversation restore returns to.
     crate::rewind::begin(initial_input, session.messages().await.len());
@@ -469,24 +488,34 @@ async fn process_prompt(session: &Arc<AgentSession>, initial_input: &str) {
     let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let streaming_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let approval_owns_stdin = session.requires_approval().await;
-    if !approval_owns_stdin {
-        spawn_streaming_reader(stdin_tx, streaming_stop.clone());
-    }
+    let reader = if approval_owns_stdin {
+        None
+    } else {
+        Some(spawn_streaming_reader(stdin_tx, streaming_stop.clone()))
+    };
 
     // Event loop
     let mut got_text = false;
     let mut saw_reasoning = false;
+    // Commands typed while the turn was running, to be run once it ends.
+    let mut held_commands: Vec<String> = Vec::new();
+
+    // Keystrokes waiting to be acted on.
+    let mut pending_input: Vec<String> = Vec::new();
 
     loop {
-        // Poll stdin non-blockingly for steer/follow-up
         while let Ok(input) = stdin_rx.try_recv() {
+            pending_input.push(input);
+        }
+        for input in pending_input.drain(..) {
             if input == CANCEL_LOOP_SIG || input == EOF_SIG {
                 session.cancel_loop().await;
                 let _ = writeln!(stdout(), "\n[loop cancelled]");
                 let _ = stdout().flush();
                 if input == EOF_SIG {
                     streaming_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-                    return;
+                    // Ctrl+D ends the session, so nothing held is run.
+                    return Vec::new();
                 }
                 continue;
             }
@@ -495,6 +524,21 @@ async fn process_prompt(session: &Arc<AgentSession>, initial_input: &str) {
                 session.abort().await;
                 interrupted = Some(steer_text);
                 let _ = writeln!(stdout(), "\n[interrupted]");
+            } else if input == "/stop" {
+                // Acts on the turn that is running, so it cannot wait for it.
+                session.cancel_loop().await;
+                let _ = writeln!(stdout(), "\n[loop cancelled]");
+            } else if input.starts_with('/') {
+                // A command, not something to say to the model.
+                //
+                // The answer reaches the screen before the turn is marked done,
+                // so a person who reads it and types `/thinking` is typing
+                // inside a window where this reader is still live. Queued as a
+                // follow-up, that command was sent as a user message and came
+                // back as an answer *about* thinking. Held here, it runs as a
+                // command the moment the turn ends.
+                let _ = writeln!(stdout(), "\n[{} will run when this turn ends]", input);
+                held_commands.push(input);
             } else {
                 session.follow_up(&input).await;
                 let _ = writeln!(stdout(), "\n[queued]");
@@ -502,8 +546,18 @@ async fn process_prompt(session: &Arc<AgentSession>, initial_input: &str) {
             let _ = stdout().flush();
         }
 
-        // Block on next event
+        // Wait for the model or for the keyboard, whichever speaks first.
+        //
+        // Waiting on the model alone meant the keyboard was read only when an
+        // event happened to arrive. A model that thinks for ten seconds sends
+        // nothing in that time, so Double-Esc did not cancel, a steer did not
+        // interrupt and a follow-up was not queued until the turn produced
+        // something — and cancelling is what a person reaches for exactly when
+        // a turn is taking too long.
         tokio::select! {
+            Some(input) = stdin_rx.recv() => {
+                pending_input.push(input);
+            }
             event = event_rx.recv() => {
                 match event {
                     Some(AgentEvent::MessageUpdate { assistant_message_event, .. }) => {
@@ -619,6 +673,27 @@ async fn process_prompt(session: &Arc<AgentSession>, initial_input: &str) {
     // Stop the streaming reader
     streaming_stop.store(true, std::sync::atomic::Ordering::SeqCst);
 
+    // Wait for the reader to leave, so a line it was still reading is in the
+    // channel before the drain below looks.
+    if let Some(reader) = reader {
+        let _ = tokio::task::spawn_blocking(move || reader.join()).await;
+    }
+
+    // Drain what arrived after the last pass over the channel.
+    //
+    // The event loop reads the channel at the top of each iteration and then
+    // breaks on `AgentEnd`. A line delivered in between is still in the
+    // channel, and the receiver is about to be dropped — so it was typed, it
+    // was echoed on screen, and it did nothing. That gap is wide enough to
+    // catch a person who reads the answer and types their next line at once,
+    // which is every person.
+    while let Ok(input) = stdin_rx.try_recv() {
+        if input == CANCEL_LOOP_SIG || input == EOF_SIG {
+            continue;
+        }
+        held_commands.push(input);
+    }
+
     let _ = prompt_handle.await;
 
     // If interrupted by steer, immediately start a new prompt
@@ -644,7 +719,7 @@ async fn process_prompt(session: &Arc<AgentSession>, initial_input: &str) {
                     let _ = writeln!(stdout(), "\n[loop cancelled]");
                     let _ = stdout().flush();
                     stop2.store(true, std::sync::atomic::Ordering::SeqCst);
-                    return;
+                    return held_commands;
                 }
                 if session.is_streaming().await && input.starts_with("/steer ") {
                     let t = input[7..].trim().to_string();
@@ -697,6 +772,7 @@ async fn process_prompt(session: &Arc<AgentSession>, initial_input: &str) {
 
     let _ = writeln!(std::io::stdout());
     let _ = stdout().flush();
+    held_commands
 }
 
 #[cfg(test)]
