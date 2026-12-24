@@ -156,7 +156,9 @@ sweep stopped there. The count above is not the whole store."
         if live > cli.max_agents {
             eprintln!(
                 "rupi: {} agents of this binary are already running, and the limit is {}. \
-Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended.",
+Raise it with --max-agents or RUPI_MAX_AGENTS if this is intended. The count is every \
+rupi agent process on this machine, this one included, started by anyone; tool daemons \
+(--tool-daemon) are not counted. RUPI_MAX_AGENTS=0 turns this check off.",
                 live, cli.max_agents
             );
             std::process::exit(3);

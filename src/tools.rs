@@ -577,6 +577,13 @@ pub fn is_read_only(name: &str) -> bool {
 
 /// Execute a tool call and return the result.
 pub fn execute_tool(tool_call: &ToolCall, ctx: &ToolContext) -> String {
+    // Arguments the tool cannot use are answered here, before anything runs and
+    // before anything is sent to a host, with a result that tells the model what
+    // to send instead. Passed on, a `null` reached the tool as a missing path,
+    // and a host that is not this binary could not be relied on to say anything.
+    if let Some(problem) = unusable_arguments(tool_call) {
+        return problem;
+    }
     // A configured host runs everything except the tools that belong to the
     // conversation. Approval has already been decided above this point, so a
     // declined call is never sent anywhere.
@@ -597,6 +604,129 @@ pub fn execute_tool(tool_call: &ToolCall, ctx: &ToolContext) -> String {
         "goal" => execute_goal(&tool_call.arguments, ctx),
         _ => format!("Unknown tool: {}", tool_call.name),
     }
+}
+
+/// Tools whose own errors already name what is missing from an empty call.
+const OWN_ARGUMENT_ERRORS: [&str; 2] = ["todo_write", "goal"];
+
+/// The required parameters of each tool, from its schema.
+fn required_parameters(name: &str) -> Vec<String> {
+    static REQUIRED: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>> =
+        std::sync::OnceLock::new();
+    REQUIRED
+        .get_or_init(|| {
+            all_tools()
+                .into_iter()
+                .map(|tool| {
+                    let required = tool.parameters["required"]
+                        .as_array()
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (tool.name.to_string(), required)
+                })
+                .collect()
+        })
+        .get(name)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Why a call's arguments cannot be used, as the result the model reads.
+///
+/// `None` when the call can go ahead. A model that sent `null`, nothing, or
+/// text that is not JSON gets an error naming the tool and its required
+/// parameters, so its next call can be the right one. A `write` whose text was
+/// cut off is left to the tool, which recovers what it can from the text.
+pub fn unusable_arguments(call: &ToolCall) -> Option<String> {
+    if call.name.trim().is_empty() {
+        return Some(
+            "Error: a tool call arrived without a tool name, so nothing ran. Call the tool \
+again, naming it and giving its arguments as a JSON object."
+                .to_string(),
+        );
+    }
+    let raw = call
+        .raw_arguments
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty());
+    let problem = match &call.arguments {
+        Value::Object(object) if !object.is_empty() => return None,
+        _ if call.name == "write" && raw.is_some() => return None,
+        Value::Object(_) => {
+            if OWN_ARGUMENT_ERRORS.contains(&call.name.as_str())
+                || required_parameters(&call.name).is_empty()
+            {
+                return None;
+            }
+            match raw {
+                Some(raw) => format!(
+                    "arguments that are not valid JSON, possibly cut off: {}",
+                    preview_arguments(raw)
+                ),
+                None => "no arguments".to_string(),
+            }
+        }
+        Value::Null => match raw {
+            Some(raw) => format!(
+                "arguments that are not valid JSON, possibly cut off: {}",
+                preview_arguments(raw)
+            ),
+            None if required_parameters(&call.name).is_empty() => return None,
+            None => "no arguments".to_string(),
+        },
+        other => format!(
+            "arguments that are a JSON {}, not an object: {}",
+            json_kind(other),
+            preview_arguments(&other.to_string())
+        ),
+    };
+    let required = required_parameters(&call.name);
+    let needs = if required.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " It requires {}.",
+            required
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    Some(format!(
+        "Error: the `{}` call arrived with {}, so it did not run. Call `{}` again with its \
+arguments as one JSON object.{}",
+        call.name, problem, call.name, needs
+    ))
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// The start of a call's argument text, cut on a character boundary.
+fn preview_arguments(raw: &str) -> String {
+    const LIMIT: usize = 200;
+    if raw.len() <= LIMIT {
+        return raw.to_string();
+    }
+    let mut end = LIMIT;
+    while !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... ({} bytes)", &raw[..end], raw.len())
 }
 
 /// How a refused tool call starts its result.
@@ -1081,11 +1211,28 @@ pub fn live_agent_count() -> usize {
         if name.parse::<u32>().is_err() {
             continue;
         }
-        if std::fs::read_link(format!("/proc/{name}/exe")).is_ok_and(|path| path == me) {
+        if !std::fs::read_link(format!("/proc/{name}/exe")).is_ok_and(|path| path == me) {
+            continue;
+        }
+        // A tool daemon is this binary but not an agent. Every agent run with
+        // `--tool-command "... rupi --tool-daemon"` has one beside it, so each
+        // agent counted twice and the limit admitted half the agents it named.
+        let cmdline = std::fs::read(format!("/proc/{name}/cmdline")).unwrap_or_default();
+        if counts_as_agent(&cmdline) {
             count += 1;
         }
     }
     count.max(1)
+}
+
+/// Whether a process with this `/proc/<pid>/cmdline` is an agent.
+///
+/// Everything but a tool daemon is. A command line that cannot be read counts,
+/// so a failure can only make the limit stricter, never looser.
+pub fn counts_as_agent(cmdline: &[u8]) -> bool {
+    !cmdline
+        .split(|byte| *byte == 0)
+        .any(|arg| arg == b"--tool-daemon")
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -5267,7 +5414,8 @@ fn execute_agent(args: &Value) -> String {
     if tasks.len() > room {
         return format!(
             "agent: refused. {} already running against a limit of {}, so there is room for {}. \
-             Asked for {}.",
+             Asked for {}. The limit is RUPI_MAX_AGENTS (or --max-agents) of the process that \
+             started this run.",
             live,
             limit,
             room,
@@ -5506,5 +5654,102 @@ mod idle_clock_tests {
                 limit
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod unusable_argument_tests {
+    use super::*;
+
+    fn call(name: &str, arguments: Value, raw: Option<&str>) -> ToolCall {
+        ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            arguments,
+            raw_arguments: raw.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_write_with_null_arguments_is_answered_with_what_to_send() {
+        let result = unusable_arguments(&call("write", Value::Null, None)).expect("must refuse");
+        assert!(result.starts_with("Error:"), "{}", result);
+        assert!(result.contains("`write`"), "{}", result);
+        assert!(result.contains("`file_path`"), "{}", result);
+        assert!(result.contains("`content`"), "{}", result);
+        assert!(result.contains("again"), "{}", result);
+    }
+
+    #[test]
+    fn an_empty_object_for_a_tool_that_needs_arguments_is_refused() {
+        let result = unusable_arguments(&call("write", serde_json::json!({}), None));
+        assert!(result.is_some_and(|r| r.contains("no arguments")));
+        let result = unusable_arguments(&call("bash", serde_json::json!({}), None));
+        assert!(result.is_some_and(|r| r.contains("`command`")));
+    }
+
+    #[test]
+    fn invalid_json_is_named_as_such() {
+        let result =
+            unusable_arguments(&call("edit", Value::Null, Some(r#"{"file_path": "a"#))).unwrap();
+        assert!(result.contains("not valid JSON"), "{}", result);
+        assert!(result.contains(r#"{"file_path": "a"#), "{}", result);
+    }
+
+    #[test]
+    fn arguments_that_are_not_an_object_are_refused() {
+        let result =
+            unusable_arguments(&call("read", serde_json::json!("a.txt"), Some("\"a.txt\"")))
+                .unwrap();
+        assert!(result.contains("JSON string"), "{}", result);
+    }
+
+    #[test]
+    fn a_cut_off_write_is_left_to_its_own_recovery() {
+        let raw = r#"{"file_path":"/tmp/x","content":"line one"#;
+        assert!(unusable_arguments(&call("write", Value::Null, Some(raw))).is_none());
+        assert!(unusable_arguments(&call("write", serde_json::json!({}), Some(raw))).is_none());
+    }
+
+    #[test]
+    fn calls_that_need_nothing_go_ahead() {
+        assert!(unusable_arguments(&call("ls", serde_json::json!({}), None)).is_none());
+        assert!(unusable_arguments(&call("ls", Value::Null, None)).is_none());
+        assert!(
+            unusable_arguments(&call("read", serde_json::json!({"file_path": "a"}), None))
+                .is_none()
+        );
+        // These name what is missing themselves.
+        assert!(unusable_arguments(&call("todo_write", serde_json::json!({}), None)).is_none());
+    }
+
+    #[test]
+    fn a_call_without_a_name_is_refused() {
+        let result = unusable_arguments(&call("", serde_json::json!({"a": 1}), None)).unwrap();
+        assert!(result.contains("without a tool name"), "{}", result);
+    }
+
+    #[test]
+    fn a_long_argument_text_is_cut_on_a_character_boundary() {
+        let raw = format!("{{\"content\":\"{}", "é".repeat(300));
+        let result = unusable_arguments(&call("edit", Value::Null, Some(&raw))).unwrap();
+        assert!(result.contains("bytes)"), "{}", result);
+    }
+
+    #[test]
+    fn a_null_write_runs_nothing_and_writes_nothing() {
+        let result = execute_tool(&call("write", Value::Null, None), &ToolContext::new());
+        assert!(result.contains("did not run"), "{}", result);
+    }
+
+    #[test]
+    fn a_tool_daemon_is_not_an_agent() {
+        assert!(!counts_as_agent(b"/usr/bin/rupi\0--tool-daemon\0"));
+        assert!(!counts_as_agent(b"rupi\0--sessions-dir\0/x\0--tool-daemon"));
+        assert!(counts_as_agent(b"/usr/bin/rupi\0--rpc\0"));
+        assert!(counts_as_agent(
+            b"/usr/bin/rupi\0-p\0start a --tool-daemon for me\0"
+        ));
+        assert!(counts_as_agent(b""));
     }
 }

@@ -53,6 +53,78 @@ pub struct PromptCostData {
     pub total_cost: Option<f64>,
 }
 
+impl PromptCostData {
+    /// The cost a provider reported, or `None` when it reported none of it.
+    pub fn from_parts(
+        prompt_cost: Option<f64>,
+        completion_cost: Option<f64>,
+        total_cost: Option<f64>,
+    ) -> Option<Self> {
+        (prompt_cost.is_some() || completion_cost.is_some() || total_cost.is_some()).then_some(
+            PromptCostData {
+                prompt_cost,
+                completion_cost,
+                total_cost,
+            },
+        )
+    }
+}
+
+fn add_cost(sum: &mut Option<f64>, part: Option<f64>) {
+    if let Some(part) = part {
+        *sum.get_or_insert(0.0) += part;
+    }
+}
+
+/// The usage of every model call in one run, for its `agent_end`.
+///
+/// Fed every event a run emits, in order. Each `message_end` adds its usage,
+/// and the next `agent_end` carries the sum and starts a new one. A run whose
+/// calls reported no usage leaves `agent_end` exactly as it always was.
+#[derive(Debug, Default)]
+pub struct RunUsage {
+    usage: Option<Usage>,
+}
+
+impl RunUsage {
+    pub fn observe(&mut self, event: &mut AgentEvent) {
+        match event {
+            AgentEvent::MessageEnd { message, .. } => {
+                let Some(part) = message.usage.as_ref() else {
+                    return;
+                };
+                let sum = self.usage.get_or_insert(Usage {
+                    input: 0,
+                    output: 0,
+                    total_tokens: 0,
+                    cost: None,
+                });
+                sum.input += part.input;
+                sum.output += part.output;
+                sum.total_tokens += part.total_tokens;
+                if let Some(cost) = part.cost.as_ref() {
+                    let total = sum.cost.get_or_insert(PromptCostData {
+                        prompt_cost: None,
+                        completion_cost: None,
+                        total_cost: None,
+                    });
+                    add_cost(&mut total.prompt_cost, cost.prompt_cost);
+                    add_cost(&mut total.completion_cost, cost.completion_cost);
+                    add_cost(&mut total.total_cost, cost.total_cost);
+                }
+            }
+            AgentEvent::AgentEnd { usage, .. } => {
+                if usage.is_none() {
+                    *usage = self.usage.take();
+                } else {
+                    self.usage = None;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Model information.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
@@ -267,6 +339,11 @@ pub enum AgentEvent {
     },
     AgentEnd {
         timestamp: u64,
+        /// What every model call of the run used and cost, summed.
+        ///
+        /// Present when at least one call reported usage. Added in 0.26.2.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
     },
     ToolExecutionStart {
         tool_name: String,
@@ -363,6 +440,7 @@ impl AgentEvent {
     pub fn agent_end() -> Self {
         AgentEvent::AgentEnd {
             timestamp: now_millis(),
+            usage: None,
         }
     }
 
@@ -491,5 +569,79 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
         assert_eq!(parsed["type"], "agent_start");
         assert!(parsed["timestamp"].as_u64().is_some());
+    }
+}
+
+#[cfg(test)]
+mod run_usage_tests {
+    use super::*;
+
+    fn end(input: u64, output: u64, cost: Option<f64>) -> AgentEvent {
+        AgentEvent::message_end(AgentMessage {
+            role: "assistant".into(),
+            content: vec![],
+            model: None,
+            usage: Some(Usage {
+                input,
+                output,
+                total_tokens: input + output,
+                cost: PromptCostData::from_parts(cost, None, cost),
+            }),
+            stop_reason: Some("tool_calls".into()),
+        })
+    }
+
+    #[test]
+    fn agent_end_carries_the_sum_of_the_run() {
+        let mut run = RunUsage::default();
+        for mut event in [
+            end(10, 2, Some(0.01)),
+            end(20, 3, Some(0.02)),
+            end(5, 1, None),
+        ] {
+            run.observe(&mut event);
+        }
+        let mut done = AgentEvent::agent_end();
+        run.observe(&mut done);
+        let wire: serde_json::Value = serde_json::from_str(&done.to_json_line()).unwrap();
+        assert_eq!(wire["type"], "agent_end");
+        assert_eq!(wire["usage"]["input"], 35);
+        assert_eq!(wire["usage"]["output"], 6);
+        assert_eq!(wire["usage"]["total_tokens"], 41);
+        let total = wire["usage"]["cost"]["total_cost"].as_f64().unwrap();
+        assert!((total - 0.03).abs() < 1e-9, "{}", total);
+
+        // The next run starts from nothing.
+        let mut next = AgentEvent::agent_end();
+        run.observe(&mut next);
+        let wire: serde_json::Value = serde_json::from_str(&next.to_json_line()).unwrap();
+        assert!(wire.get("usage").is_none(), "{}", wire);
+    }
+
+    #[test]
+    fn agent_end_without_usage_is_the_event_it_always_was() {
+        let mut run = RunUsage::default();
+        let mut done = AgentEvent::agent_end();
+        run.observe(&mut done);
+        let wire: serde_json::Value = serde_json::from_str(&done.to_json_line()).unwrap();
+        let keys: Vec<&String> = wire.as_object().unwrap().keys().collect();
+        assert_eq!(keys.len(), 2, "{}", wire);
+        assert!(wire.get("timestamp").is_some());
+        // And an old line still reads.
+        let old: AgentEvent =
+            serde_json::from_str(r#"{"type":"agent_end","timestamp":1}"#).unwrap();
+        assert!(matches!(old, AgentEvent::AgentEnd { usage: None, .. }));
+    }
+
+    #[test]
+    fn a_run_with_tokens_but_no_price_has_no_cost() {
+        let mut run = RunUsage::default();
+        let mut e = end(1, 1, None);
+        run.observe(&mut e);
+        let mut done = AgentEvent::agent_end();
+        run.observe(&mut done);
+        let wire: serde_json::Value = serde_json::from_str(&done.to_json_line()).unwrap();
+        assert_eq!(wire["usage"]["input"], 1);
+        assert!(wire["usage"].get("cost").is_none());
     }
 }

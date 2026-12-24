@@ -318,10 +318,12 @@ async fn handle_async_prompt(
     let tx_clone = tx.clone();
     let ready = admitted.clone();
     let _event_forwarder = tokio::spawn(async move {
-        while let Some(event) = event_rx.recv().await {
+        let mut run_usage = RunUsage::default();
+        while let Some(mut event) = event_rx.recv().await {
             if matches!(event, AgentEvent::AgentStart { .. }) {
                 ready.notify_one();
             }
+            run_usage.observe(&mut event);
             let _ = tx_clone.send(event.to_json_line());
         }
     });

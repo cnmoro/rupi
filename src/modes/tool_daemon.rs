@@ -31,6 +31,9 @@ struct ToolRequest {
     /// agent would read a beat as the answer and report the tool as broken.
     #[serde(default)]
     heartbeat: bool,
+    /// The argument text of a call that did not parse, when the agent sends it.
+    #[serde(default)]
+    raw_arguments: Option<String>,
 }
 
 /// How often a running call reports that it is still running.
@@ -106,7 +109,7 @@ async fn handle(request: ToolRequest, context: &ToolContext) -> serde_json::Valu
         id: request.id.clone(),
         name: request.name,
         arguments: request.arguments,
-        raw_arguments: None,
+        raw_arguments: request.raw_arguments,
     };
     // No approval callback: approval is the agent's decision, and it is taken
     // before the call is sent.

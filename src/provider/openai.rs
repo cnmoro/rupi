@@ -41,6 +41,16 @@ struct ChatRequest {
     /// that worked before this field existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
+    /// OpenAI's way to ask for token usage on a streamed answer.
+    ///
+    /// Sent only to hosts known to accept it (see `usage_fields`), for the same
+    /// reason as `reasoning_effort`: a strict server rejects a field it does
+    /// not know with a 400 on the whole request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<serde_json::Value>,
+    /// OpenRouter's way to ask for usage, cost included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -121,27 +131,305 @@ struct ChunkToolCall {
 struct ChunkToolCallFunction {
     #[serde(default)]
     name: Option<String>,
+    /// Usually a fragment of a JSON string. Some gateways send the whole
+    /// arguments as a JSON object instead, or `null`.
+    ///
+    /// Typed as a `String`, an object failed to deserialize, and the failure
+    /// threw away the whole chunk it came in: the call's id, its name and any
+    /// text beside it vanished with no error, and the call that remained had no
+    /// arguments at all.
     #[serde(default)]
-    arguments: Option<String>,
+    arguments: Option<serde_json::Value>,
 }
 
+/// Token counts and price, as the provider reports them.
+///
+/// Every field is optional and nullable. A `null` in a `u64` field failed the
+/// whole chunk, and with it the usage of the call.
 #[derive(Debug, Default, Deserialize)]
 struct ChunkUsage {
     #[serde(default)]
-    prompt_tokens: u64,
+    prompt_tokens: Option<u64>,
     #[serde(default)]
-    completion_tokens: u64,
+    completion_tokens: Option<u64>,
     #[serde(default)]
-    cost: Option<f64>,
+    cost: Option<serde_json::Value>,
+}
+
+impl ChunkUsage {
+    /// The price, whether it came as a number or as a numeric string.
+    fn cost(&self) -> Option<f64> {
+        match self.cost.as_ref()? {
+            serde_json::Value::Number(n) => n.as_f64(),
+            serde_json::Value::String(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
 }
 
 /// Accumulated tool call during streaming.
 #[derive(Debug, Default)]
 struct AccumulatedToolCall {
-    index: usize,
+    /// The `index` the provider gave the call, when it gave one.
+    ///
+    /// A key, not a position. Anthropic models behind OpenRouter number a call
+    /// after the text block before it, so the first call can arrive as index 1.
+    /// Used as a position, that left an empty call at 0, with no name and no id.
+    index: Option<usize>,
     id: String,
     name: String,
     arguments: String,
+}
+
+/// Whether `text` is one complete JSON value and nothing else.
+fn is_complete_json(text: &str) -> bool {
+    !text.trim().is_empty() && serde_json::from_str::<serde_json::Value>(text).is_ok()
+}
+
+impl AccumulatedToolCall {
+    /// Add one `arguments` fragment from a delta.
+    fn add_arguments(&mut self, fragment: &serde_json::Value) {
+        match fragment {
+            serde_json::Value::Null => {}
+            serde_json::Value::String(text) => self.add_argument_text(text),
+            // The whole arguments, sent as an object rather than as text.
+            other => {
+                let text = other.to_string();
+                self.add_argument_text(&text);
+            }
+        }
+    }
+
+    fn add_argument_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let held = self.arguments.trim();
+        // A gateway that restates the finished arguments in a last chunk, after
+        // streaming them, would otherwise double them into invalid JSON. Two
+        // complete values in a row are never one call's argument text.
+        //
+        // An opening `{}` that real fragments then follow is a placeholder, not
+        // arguments: appending to it produced `{}{"file_path": ...`.
+        let restated = is_complete_json(held) && is_complete_json(text);
+        let placeholder = held == "{}" && text.trim_start().starts_with('{');
+        if restated || placeholder {
+            self.arguments = text.to_string();
+        } else {
+            self.arguments.push_str(text);
+        }
+    }
+}
+
+/// Find, or open, the slot a tool-call fragment belongs to.
+fn tool_call_slot(
+    tool_calls: &mut Vec<AccumulatedToolCall>,
+    index: Option<usize>,
+    id: Option<&str>,
+) -> usize {
+    let id = id.filter(|id| !id.is_empty());
+    match index {
+        Some(index) => {
+            if let Some(slot) = tool_calls.iter().position(|c| c.index == Some(index)) {
+                return slot;
+            }
+            tool_calls.push(AccumulatedToolCall {
+                index: Some(index),
+                ..Default::default()
+            });
+            tool_calls.len() - 1
+        }
+        // With no index, a fragment belongs to the call being accumulated. Only
+        // an id that DIFFERS from the open call starts a new one: some servers
+        // repeat the same id on every fragment, and treating each repeat as a
+        // new call split one call into several, each holding a piece of the
+        // arguments and none of them valid JSON.
+        None => {
+            let open = tool_calls.last().map(|last| last.id.as_str()).unwrap_or("");
+            let starts_new = match id {
+                Some(id) => !open.is_empty() && id != open,
+                None => false,
+            };
+            if tool_calls.is_empty() || starts_new {
+                tool_calls.push(AccumulatedToolCall::default());
+            }
+            tool_calls.len() - 1
+        }
+    }
+}
+
+/// Apply one streamed tool-call fragment.
+fn accumulate_tool_call(tool_calls: &mut Vec<AccumulatedToolCall>, tc: ChunkToolCall) {
+    let slot = tool_call_slot(tool_calls, tc.index, tc.id.as_deref());
+    let acc = &mut tool_calls[slot];
+    // An empty id or name on a later fragment is "no change", not a value. Taken
+    // as a value, it erased what the first fragment said.
+    if let Some(id) = tc.id.filter(|id| !id.is_empty()) {
+        acc.id = id;
+    }
+    if let Some(func) = tc.function {
+        if let Some(name) = func.name.filter(|name| !name.is_empty()) {
+            acc.name = name;
+        }
+        if let Some(args) = func.arguments {
+            acc.add_arguments(&args);
+        }
+    }
+}
+
+/// Parse a call's accumulated argument text.
+///
+/// Returns the arguments, and the raw text when it could not be read as JSON so
+/// a truncated `write` can still be recovered.
+fn parse_tool_arguments(raw: &str) -> (serde_json::Value, Option<String>) {
+    let trimmed = raw.trim();
+    // No arguments at all is an empty object. As `null` it was sent back to the
+    // provider as the text "null" in the next request, which strict gateways
+    // reject, and a call that needs no arguments read as a broken one.
+    if trimmed.is_empty() {
+        return (serde_json::json!({}), None);
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Null) => (serde_json::json!({}), None),
+        Ok(serde_json::Value::String(inner)) => {
+            // Encoded twice: a JSON string holding the JSON object.
+            match serde_json::from_str::<serde_json::Value>(&inner) {
+                Ok(value @ serde_json::Value::Object(_)) => (value, None),
+                _ => (serde_json::Value::String(inner), Some(raw.to_string())),
+            }
+        }
+        Ok(value @ serde_json::Value::Object(_)) => (value, None),
+        Ok(other) => (other, Some(raw.to_string())),
+        Err(_) => {
+            // The same object sent twice in a row reads as one.
+            let mut values =
+                serde_json::Deserializer::from_str(trimmed).into_iter::<serde_json::Value>();
+            if let Some(Ok(first @ serde_json::Value::Object(_))) = values.next() {
+                let rest: Result<Vec<_>, _> = values.collect();
+                if rest.is_ok_and(|rest| !rest.is_empty() && rest.iter().all(|v| *v == first)) {
+                    return (first, None);
+                }
+            }
+            (serde_json::Value::Null, Some(raw.to_string()))
+        }
+    }
+}
+
+/// Turn the accumulated fragments into the calls the session runs.
+fn finish_tool_calls(accumulated: Vec<AccumulatedToolCall>) -> Vec<ToolCall> {
+    let mut merged: Vec<AccumulatedToolCall> = Vec::new();
+    for call in accumulated {
+        // Argument text that arrived under an index of its own, with no id and
+        // no name, belongs to the call before it when that call's own text is
+        // not yet a whole value.
+        if call.name.is_empty() && call.id.is_empty() {
+            if call.arguments.trim().is_empty() {
+                // A slot no fragment ever filled.
+                continue;
+            }
+            if let Some(previous) = merged.last_mut() {
+                if !is_complete_json(&previous.arguments) {
+                    previous.add_argument_text(&call.arguments);
+                    continue;
+                }
+            }
+        }
+        merged.push(call);
+    }
+    merged
+        .into_iter()
+        .map(|tc| {
+            let (arguments, raw_arguments) = parse_tool_arguments(&tc.arguments);
+            // A tool result has to name the call it answers.
+            let id = if tc.id.is_empty() {
+                format!("call_{}", uuid::Uuid::new_v4().simple())
+            } else {
+                tc.id
+            };
+            ToolCall {
+                id,
+                name: tc.name,
+                arguments,
+                raw_arguments,
+            }
+        })
+        .collect()
+}
+
+/// Environment variable that puts an output limit back on one-off calls.
+///
+/// See `one_off_max_tokens`.
+pub const ONE_OFF_MAX_TOKENS_VAR: &str = "RUPI_ONE_OFF_MAX_TOKENS";
+
+/// Environment variable that decides whether a streamed request asks for usage.
+pub const STREAM_USAGE_VAR: &str = "RUPI_STREAM_USAGE";
+
+/// What `RUPI_ONE_OFF_MAX_TOKENS` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OneOffLimit {
+    /// No `max_tokens` field: the provider's own ceiling applies.
+    None,
+    /// The budget sized from the context window, as before 0.26.2.
+    Auto,
+    /// This many tokens.
+    Fixed(u64),
+}
+
+fn parse_one_off_limit(value: Option<&str>) -> OneOffLimit {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return OneOffLimit::None;
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "0" | "off" | "none" | "false" | "no" => OneOffLimit::None,
+        "auto" | "1" | "on" | "true" | "yes" => OneOffLimit::Auto,
+        other => match other.parse::<u64>() {
+            Ok(n) => OneOffLimit::Fixed(n),
+            Err(_) => OneOffLimit::None,
+        },
+    }
+}
+
+/// The host of a base URL, lower case.
+fn host_of(base_url: &str) -> String {
+    let rest = base_url.split("://").nth(1).unwrap_or(base_url);
+    rest.split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_host(base_url: &str, domain: &str) -> bool {
+    let host = host_of(base_url);
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+/// The fields that ask a streamed request for its usage, cost included.
+///
+/// OpenAI sends no usage on a stream unless `stream_options.include_usage` asks
+/// for it, and OpenRouter documents `usage.include` for the cost. Both go only
+/// to hosts known to accept them: a strict local server can answer an unknown
+/// field with a 400, and a request that worked yesterday must keep working.
+/// `RUPI_STREAM_USAGE=1` sends `stream_options` to any host, `0` to none.
+fn usage_fields(
+    base_url: &str,
+    setting: Option<&str>,
+) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
+    let openrouter = is_host(base_url, "openrouter.ai");
+    let known = openrouter || is_host(base_url, "api.openai.com");
+    let wanted = match setting.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) if matches!(s.as_str(), "1" | "on" | "true" | "yes") => true,
+        Some(s) if matches!(s.as_str(), "0" | "off" | "false" | "no") => false,
+        _ => known,
+    };
+    if !wanted {
+        return (None, None);
+    }
+    let stream_options = Some(serde_json::json!({"include_usage": true}));
+    let usage = openrouter.then(|| serde_json::json!({"include": true}));
+    (stream_options, usage)
 }
 
 /// True for opencode.ai endpoints (the only ones that want `x-opencode-session`).
@@ -220,9 +508,25 @@ const MAX_ONE_OFF_OUTPUT: u64 = 32768;
 const ONE_OFF_OUTPUT_MARGIN: u64 = 1024;
 
 impl OpenAIProvider {
+    /// The `max_tokens` a one-off call sends, if any.
+    ///
+    /// None by default. A limit on output is also a limit on reasoning, and a
+    /// caller that wants the model to think as long as it needs cannot have
+    /// rupi cap it behind its back; the streamed turns never sent one either.
+    /// `RUPI_ONE_OFF_MAX_TOKENS=auto` restores the budget sized from the window
+    /// that 0.26.1 and earlier always sent, and a number sends that number.
+    fn one_off_max_tokens(&self, messages: &[Message]) -> Option<u64> {
+        match parse_one_off_limit(std::env::var(ONE_OFF_MAX_TOKENS_VAR).ok().as_deref()) {
+            OneOffLimit::None => None,
+            OneOffLimit::Auto => Some(self.one_off_output_budget(messages)),
+            OneOffLimit::Fixed(n) => Some(n),
+        }
+    }
+
     /// Output budget for a one-off call, such as a compaction summary.
     ///
-    /// This was a fixed 4096. On a reasoning model the thinking consumes that
+    /// Sent only when `RUPI_ONE_OFF_MAX_TOKENS=auto` asks for it. It was a fixed
+    /// 4096 once. On a reasoning model the thinking consumes that
     /// budget, so the summary arrived truncated or empty, checkpoint validation
     /// rejected it, the one retry failed the same way, and every compaction fell
     /// back to the mechanical checkpoint. The budget now follows the window and
@@ -287,25 +591,12 @@ impl OpenAIProvider {
         let api_key = self.config.api_key.clone();
         let client = self.client.clone();
         let model = model.to_string();
-        let api_messages = OpenAIProvider::build_messages(messages);
-
-        let mut body = serde_json::json!({
-            "model": model,
-            "messages": api_messages,
-            "stream": false,
-            "max_tokens": self.one_off_output_budget(messages),
-        });
-        if with_tools && !self.cached_tools.is_empty() {
-            body["tools"] = serde_json::Value::Array(self.cached_tools.clone());
-            // `auto`, matching the streaming call exactly. `none` reads as the safer
-            // choice — it forces text — but several of the backends this alignment
-            // targets render `tool_choice` into the chat template, so a different
-            // value changes the tokenized prompt and silently discards the very
-            // cache this call exists to hit. The instruction already tells the model
-            // not to call a tool, and if one comes back anyway `complete_aligned`
-            // retries without tools.
-            body["tool_choice"] = serde_json::json!("auto");
-        }
+        let body = self.one_off_body(
+            &model,
+            messages,
+            with_tools,
+            self.one_off_max_tokens(messages),
+        );
 
         let response = client
             .post(&url)
@@ -335,6 +626,36 @@ impl OpenAIProvider {
                 status_code: 0,
             })
         }
+    }
+
+    /// The body of a one-off call. `max_tokens` goes out only when asked for.
+    fn one_off_body(
+        &self,
+        model: &str,
+        messages: &[Message],
+        with_tools: bool,
+        max_tokens: Option<u64>,
+    ) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": OpenAIProvider::build_messages(messages),
+            "stream": false,
+        });
+        if let Some(limit) = max_tokens {
+            body["max_tokens"] = serde_json::json!(limit);
+        }
+        if with_tools && !self.cached_tools.is_empty() {
+            body["tools"] = serde_json::Value::Array(self.cached_tools.clone());
+            // `auto`, matching the streaming call exactly. `none` reads as the safer
+            // choice — it forces text — but several of the backends this alignment
+            // targets render `tool_choice` into the chat template, so a different
+            // value changes the tokenized prompt and silently discards the very
+            // cache this call exists to hit. The instruction already tells the model
+            // not to call a tool, and if one comes back anyway `complete_aligned`
+            // retries without tools.
+            body["tool_choice"] = serde_json::json!("auto");
+        }
+        body
     }
 
     /// Marker that asks a server to cache the KV state up to and including a message.
@@ -442,6 +763,11 @@ impl ChatProvider for OpenAIProvider {
 
         let (tx, rx) = mpsc::channel(256);
 
+        let (stream_options, usage) = usage_fields(
+            &self.config.base_url,
+            std::env::var(STREAM_USAGE_VAR).ok().as_deref(),
+        );
+
         // Establish the request before returning the receiver so the caller can
         // retry HTTP failures without replaying a partially emitted response.
         let body = ChatRequest {
@@ -452,6 +778,8 @@ impl ChatProvider for OpenAIProvider {
             tools: Some(serialized_tools),
             tool_choice: Some(serde_json::json!("auto")),
             reasoning_effort: reasoning_effort.map(str::to_string),
+            stream_options,
+            usage,
         };
 
         if *signal.borrow() {
@@ -533,9 +861,13 @@ impl ChatProvider for OpenAIProvider {
                                     if !data.is_empty() {
                                         if let Ok(chunk) = serde_json::from_str::<ChatChunk>(data) {
                                             if let Some(usage) = chunk.usage {
-                                                input_tokens = usage.prompt_tokens;
-                                                output_tokens = usage.completion_tokens;
-                                                if let Some(c) = usage.cost {
+                                                if let Some(n) = usage.prompt_tokens {
+                                                    input_tokens = n;
+                                                }
+                                                if let Some(n) = usage.completion_tokens {
+                                                    output_tokens = n;
+                                                }
+                                                if let Some(c) = usage.cost() {
                                                     cost = Some(super::PromptCost {
                                                         prompt_cost: c,
                                                         completion_cost: 0.0,
@@ -558,52 +890,7 @@ impl ChatProvider for OpenAIProvider {
                                                 }
                                                 if let Some(chunk_tool_calls) = delta.tool_calls {
                                                     for tc in chunk_tool_calls {
-                                                        // With no index, a fragment
-                                                        // belongs to the call being
-                                                        // accumulated. Only an id
-                                                        // that DIFFERS from the open
-                                                        // call starts a new one:
-                                                        // some servers repeat the
-                                                        // same id on every fragment,
-                                                        // and treating each repeat as
-                                                        // a new call split one call
-                                                        // into several, each holding
-                                                        // a piece of the arguments
-                                                        // and none of them valid JSON.
-                                                        let index = match tc.index {
-                                                            Some(index) => index,
-                                                            None => {
-                                                                let open = tool_calls
-                                                                    .last()
-                                                                    .map(|last: &AccumulatedToolCall| last.id.clone())
-                                                                    .unwrap_or_default();
-                                                                let starts_new = match tc.id.as_deref() {
-                                                                    Some(id) => !open.is_empty() && id != open,
-                                                                    None => false,
-                                                                };
-                                                                if tool_calls.is_empty() || starts_new {
-                                                                    tool_calls.len()
-                                                                } else {
-                                                                    tool_calls.len() - 1
-                                                                }
-                                                            }
-                                                        };
-                                                        while tool_calls.len() <= index {
-                                                            tool_calls.push(AccumulatedToolCall::default());
-                                                        }
-                                                        let acc = &mut tool_calls[index];
-                                                        acc.index = index;
-                                                        if let Some(id) = tc.id {
-                                                            acc.id = id;
-                                                        }
-                                                        if let Some(func) = tc.function {
-                                                            if let Some(name) = func.name {
-                                                                acc.name = name;
-                                                            }
-                                                            if let Some(args) = func.arguments {
-                                                                acc.arguments.push_str(&args);
-                                                            }
-                                                        }
+                                                        accumulate_tool_call(&mut tool_calls, tc);
                                                     }
                                                 }
                                             }
@@ -638,22 +925,8 @@ impl ChatProvider for OpenAIProvider {
             }
 
             // Check if there were tool calls
-            if !tool_calls.is_empty() {
-                let calls: Vec<ToolCall> = tool_calls
-                    .into_iter()
-                    .map(|tc| {
-                        let raw = tc.arguments.clone();
-                        let parsed = serde_json::from_str(&raw).ok();
-                        let truncated = parsed.is_none() && !raw.is_empty();
-                        ToolCall {
-                            id: tc.id,
-                            name: tc.name,
-                            arguments: parsed.unwrap_or_default(),
-                            raw_arguments: if truncated { Some(raw) } else { None },
-                        }
-                    })
-                    .collect();
-
+            let calls: Vec<ToolCall> = finish_tool_calls(tool_calls);
+            if !calls.is_empty() {
                 let _ = tx
                     .send(StreamEvent::ToolCalls {
                         calls,
@@ -960,5 +1233,296 @@ mod opencode_tests {
         let id = opencode_session_id();
         assert!(reqwest::header::HeaderValue::from_str(&id).is_ok());
         assert!(!id.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod stream_assembly_tests {
+    use super::*;
+
+    fn chunk(json: &str) -> ChatChunk {
+        serde_json::from_str(json).expect("the chunk must deserialize")
+    }
+
+    fn feed(chunks: &[&str]) -> Vec<ToolCall> {
+        let mut acc = Vec::new();
+        for raw in chunks {
+            for choice in chunk(raw).choices {
+                for tc in choice.delta.tool_calls.unwrap_or_default() {
+                    accumulate_tool_call(&mut acc, tc);
+                }
+            }
+        }
+        finish_tool_calls(acc)
+    }
+
+    #[test]
+    fn a_first_call_numbered_one_is_one_call() {
+        // Anthropic behind OpenRouter numbers the call after its text block.
+        let calls = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"toolu_1","type":"function","function":{"name":"write","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"file_path\":\"a.txt\","}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"content\":\"hi\"}"}}]}}]}"#,
+        ]);
+        assert_eq!(calls.len(), 1, "{:?}", calls);
+        assert_eq!(calls[0].name, "write");
+        assert_eq!(calls[0].id, "toolu_1");
+        assert_eq!(calls[0].arguments["file_path"], "a.txt");
+        assert_eq!(calls[0].arguments["content"], "hi");
+        assert!(calls[0].raw_arguments.is_none());
+    }
+
+    #[test]
+    fn arguments_sent_as_an_object_survive() {
+        // Typed as a string, this chunk failed to deserialize and was dropped
+        // whole, name and id with it.
+        let calls = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write","arguments":{"file_path":"b.txt","content":"x"}}}]}}]}"#,
+        ]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["file_path"], "b.txt");
+    }
+
+    #[test]
+    fn null_arguments_do_not_drop_the_chunk() {
+        let calls = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"ls","arguments":null}}]}}]}"#,
+        ]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "ls");
+        assert_eq!(calls[0].arguments, serde_json::json!({}));
+    }
+
+    #[test]
+    fn arguments_restated_in_the_last_chunk_are_not_doubled() {
+        let calls = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write","arguments":"{\"file_path\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"c.txt\",\"content\":\"y\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"file_path\":\"c.txt\",\"content\":\"y\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["file_path"], "c.txt");
+        assert!(calls[0].raw_arguments.is_none());
+    }
+
+    #[test]
+    fn an_empty_object_placeholder_gives_way_to_the_real_fragments() {
+        let calls = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"file_path\":\"d.txt\","}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"content\":\"z\"}"}}]}}]}"#,
+        ]);
+        assert_eq!(calls[0].arguments["file_path"], "d.txt");
+    }
+
+    #[test]
+    fn an_empty_id_or_name_on_a_later_fragment_changes_nothing() {
+        let calls = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":"{\"file_path\":\"x\"}"}}]}}]}"#,
+        ]);
+        assert_eq!(calls[0].id, "c1");
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments["file_path"], "x");
+    }
+
+    #[test]
+    fn argument_text_under_an_index_of_its_own_joins_its_call() {
+        let calls = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write","arguments":"{\"file_path\":\"e.txt\","}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"content\":\"w\"}"}}]}}]}"#,
+        ]);
+        assert_eq!(calls.len(), 1, "{:?}", calls);
+        assert_eq!(calls[0].arguments["content"], "w");
+    }
+
+    #[test]
+    fn two_real_calls_stay_two() {
+        let calls = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{\"file_path\":\"a\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"read","arguments":"{\"file_path\":\"b\"}"}}]}}]}"#,
+        ]);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].arguments["file_path"], "b");
+    }
+
+    #[test]
+    fn a_call_with_no_id_gets_one() {
+        let calls = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"ls","arguments":"{}"}}]}}]}"#,
+        ]);
+        assert!(calls[0].id.starts_with("call_"), "{}", calls[0].id);
+    }
+
+    #[test]
+    fn argument_text_is_read_the_way_models_actually_send_it() {
+        assert_eq!(parse_tool_arguments(""), (serde_json::json!({}), None));
+        assert_eq!(parse_tool_arguments("  "), (serde_json::json!({}), None));
+        assert_eq!(parse_tool_arguments("null"), (serde_json::json!({}), None));
+        // Encoded twice.
+        let (value, raw) = parse_tool_arguments(r#""{\"file_path\":\"a\"}""#);
+        assert_eq!(value["file_path"], "a");
+        assert!(raw.is_none());
+        // The same object twice in a row.
+        let (value, raw) = parse_tool_arguments(r#"{"a":1}{"a":1}"#);
+        assert_eq!(value, serde_json::json!({"a": 1}));
+        assert!(raw.is_none());
+        // Cut off: kept as text, for the recovery in `write`.
+        let (value, raw) = parse_tool_arguments(r#"{"file_path":"a","content":"par"#);
+        assert!(value.is_null());
+        assert!(raw.is_some());
+        // Not an object: handed on, with the text, for the tool to refuse.
+        let (value, raw) = parse_tool_arguments("[1,2]");
+        assert!(value.is_array());
+        assert!(raw.is_some());
+    }
+
+    #[test]
+    fn usage_with_nulls_and_a_string_price_still_reads() {
+        let c = chunk(
+            r#"{"choices":[],"usage":{"prompt_tokens":null,"completion_tokens":7,"cost":"0.0125"}}"#,
+        );
+        let usage = c.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, None);
+        assert_eq!(usage.completion_tokens, Some(7));
+        assert_eq!(usage.cost(), Some(0.0125));
+        let c =
+            chunk(r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"cost":0.5}}"#);
+        assert_eq!(c.usage.unwrap().cost(), Some(0.5));
+    }
+
+    #[test]
+    fn usage_is_asked_for_only_where_it_is_known_to_be_accepted() {
+        let (opts, usage) = usage_fields("https://openrouter.ai/api/v1", None);
+        assert_eq!(opts, Some(serde_json::json!({"include_usage": true})));
+        assert_eq!(usage, Some(serde_json::json!({"include": true})));
+        let (opts, usage) = usage_fields("https://api.openai.com/v1", None);
+        assert!(opts.is_some());
+        assert!(usage.is_none());
+        // A local server gets exactly the bytes it always got.
+        assert_eq!(usage_fields("http://127.0.0.1:8080/v1", None), (None, None));
+        assert_eq!(
+            usage_fields("https://notopenrouter.ai/v1", None),
+            (None, None)
+        );
+        // The override, both ways.
+        let (opts, usage) = usage_fields("http://127.0.0.1:8080/v1", Some("1"));
+        assert!(opts.is_some());
+        assert!(usage.is_none());
+        assert_eq!(
+            usage_fields("https://openrouter.ai/api/v1", Some("0")),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn the_one_off_limit_setting_reads_as_documented() {
+        assert_eq!(parse_one_off_limit(None), OneOffLimit::None);
+        assert_eq!(parse_one_off_limit(Some("")), OneOffLimit::None);
+        assert_eq!(parse_one_off_limit(Some("0")), OneOffLimit::None);
+        assert_eq!(parse_one_off_limit(Some("off")), OneOffLimit::None);
+        assert_eq!(parse_one_off_limit(Some("auto")), OneOffLimit::Auto);
+        assert_eq!(parse_one_off_limit(Some("AUTO")), OneOffLimit::Auto);
+        assert_eq!(parse_one_off_limit(Some("8192")), OneOffLimit::Fixed(8192));
+        assert_eq!(parse_one_off_limit(Some("nonsense")), OneOffLimit::None);
+    }
+
+    fn provider() -> OpenAIProvider {
+        OpenAIProvider::new(OpenAIConfig {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: "t".into(),
+            model: "m".into(),
+            context_window: 128_000,
+            reasoning: false,
+            timeout_secs: 0,
+        })
+    }
+
+    #[test]
+    fn a_one_off_call_sends_no_output_limit_by_default() {
+        // The compaction summary is one of these. A cap on output is a cap on
+        // the model's reasoning, which a caller may forbid.
+        let messages = vec![Message::new("user", "summarize this")];
+        for with_tools in [false, true] {
+            let body = provider().one_off_body("m", &messages, with_tools, None);
+            assert!(body.get("max_tokens").is_none(), "{}", body);
+            assert!(body.get("max_completion_tokens").is_none(), "{}", body);
+        }
+    }
+
+    #[test]
+    fn a_one_off_limit_is_sent_when_asked_for() {
+        let messages = vec![Message::new("user", "summarize this")];
+        let body = provider().one_off_body("m", &messages, false, Some(1234));
+        assert_eq!(body["max_tokens"], 1234);
+    }
+
+    #[test]
+    fn a_streamed_request_carries_no_output_limit() {
+        let body = ChatRequest {
+            model: "m".into(),
+            messages: vec![],
+            stream: true,
+            max_tokens: None,
+            tools: None,
+            tool_choice: None,
+            reasoning_effort: None,
+            stream_options: None,
+            usage: None,
+        };
+        let wire = serde_json::to_value(&body).unwrap();
+        assert!(wire.get("max_tokens").is_none());
+        assert!(wire.get("stream_options").is_none());
+        assert!(wire.get("usage").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_streamed_call_numbered_one_reaches_the_session_whole() {
+        let mut server = mockito::Server::new_async().await;
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Writing.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"toolu_9\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":{\"file_path\":\"f.txt\",\"content\":\"ok\"}}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":0.002}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let _mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_body(body)
+            .create_async()
+            .await;
+        let provider = OpenAIProvider::new(OpenAIConfig {
+            base_url: server.url(),
+            api_key: "k".into(),
+            model: "m".into(),
+            context_window: 8192,
+            timeout_secs: 0,
+            reasoning: false,
+        });
+        let (_tx, signal) = watch::channel(false);
+        let mut rx = provider
+            .stream_chat("m", &[Message::new("user", "go")], None, signal)
+            .await
+            .unwrap();
+        let mut seen = None;
+        while let Some(event) = rx.recv().await {
+            if let StreamEvent::ToolCalls {
+                calls,
+                cost,
+                input_tokens,
+                ..
+            } = event
+            {
+                seen = Some((calls, cost, input_tokens));
+            }
+        }
+        let (calls, cost, input_tokens) = seen.expect("no tool calls arrived");
+        assert_eq!(calls.len(), 1, "{:?}", calls);
+        assert_eq!(calls[0].name, "write");
+        assert_eq!(calls[0].arguments["file_path"], "f.txt");
+        assert_eq!(cost.map(|c| c.total_cost), Some(0.002));
+        assert_eq!(input_tokens, 10);
     }
 }

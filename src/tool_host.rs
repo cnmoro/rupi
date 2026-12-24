@@ -114,7 +114,7 @@ pub fn forward(
     // one call's output to the next. Draining stale lines alone is a race: the
     // leftover can arrive just after the drain.
     let exchange_id = format!("{}#{}", call.id, next_sequence());
-    let request = serde_json::json!({
+    let mut request = serde_json::json!({
         "id": exchange_id,
         "name": call.name,
         "arguments": call.arguments,
@@ -124,6 +124,12 @@ pub fn forward(
         // working across versions.
         "heartbeat": true,
     });
+    // The text of a call whose arguments did not parse, so a `write` cut off
+    // mid-stream is recovered on the host as it would be here. Added only when
+    // there is one, and ignored by a daemon that does not know it.
+    if let Some(raw) = call.raw_arguments.as_ref() {
+        request["raw_arguments"] = serde_json::Value::String(raw.clone());
+    }
     Some(
         match exchange(host, &exchange_id, &request.to_string(), control) {
             Ok(result) => result,

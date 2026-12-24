@@ -2054,11 +2054,14 @@ recoverable. Re-run the command if you need it.]",
                         text: Some(full_content.clone()),
                     }],
                     model: Some(current_model.clone()),
+                    // The price of this call. Left out here, a caller summing
+                    // `message_end` costs saw only the last call of every run,
+                    // because every call before it ended in tool calls.
                     usage: Some(Usage {
                         input: input_tokens,
                         output: output_tokens,
                         total_tokens: input_tokens + output_tokens,
-                        cost: None,
+                        cost: PromptCostData::from_parts(prompt_cost, completion_cost, total_cost),
                     }),
                     stop_reason: Some("tool_calls".to_string()),
                 }));
@@ -2214,16 +2217,7 @@ recoverable. Re-run the command if you need it.]",
             // No tool calls — this is the final response.
             // Reset empty response retry counter on success
             *self.empty_response_retries.lock().await = 0;
-            let cost_data =
-                if prompt_cost.is_some() || completion_cost.is_some() || total_cost.is_some() {
-                    Some(PromptCostData {
-                        prompt_cost,
-                        completion_cost,
-                        total_cost,
-                    })
-                } else {
-                    None
-                };
+            let cost_data = PromptCostData::from_parts(prompt_cost, completion_cost, total_cost);
 
             // Add assistant message to history
             let rc = if reasoning_content.is_empty() {
